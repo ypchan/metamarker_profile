@@ -188,6 +188,7 @@ python3 -m compileall metamarker_profile
 | Tool | Purpose |
 |---|---|
 | `miniasm` | assemble lineage-extracted `merged_segments.fq.gz` from minimap2 all-vs-all overlaps |
+| `samtools` | create/index BAM files and calculate coverage for Geneious inspection |
 | `Rscript` | syntax checks for R analysis templates |
 | `mamba` / `conda` | environment management |
 | `aria2c` | faster reference download |
@@ -196,7 +197,7 @@ python3 -m compileall metamarker_profile
 
 ```bash
 mamba create -n metamarker_profile -c conda-forge -c bioconda \
-  python polars rich rich-argparse seqkit minimap2 miniasm bbmap \
+  python polars rich rich-argparse seqkit minimap2 miniasm samtools bbmap \
   r-base r-ggplot2 r-vegan r-igraph
 
 mamba activate metamarker_profile
@@ -446,7 +447,7 @@ If R1/R2 read counts differ, `read_count_delta` records the difference. Downstre
 
 ### Step 02 — extract marker candidate reads
 
-Uses `BBDuk` to extract marker-matching R1 and R2 reads independently. This allows input files with different read counts; downstream alignment restores mate relationships by read ID.
+Uses `BBDuk` to extract marker-matching R1 and R2 reads independently. This allows input files with different read counts; downstream PAF parsing restores mate relationships by read ID.
 
 | Option | 16S default | 18S default | ITS default | Meaning |
 |---|---:|---:|---:|---|
@@ -457,6 +458,8 @@ Uses `BBDuk` to extract marker-matching R1 and R2 reads independently. This allo
 | `--bbmap-mem` | colspan | colspan | `64G` | Java heap passed to BBDuk |
 | `--bbduk-threads` | colspan | colspan | `auto` | BBDuk threads per sample |
 | `--bbduk-max-threads` | colspan | colspan | `12` | cap for BBDuk threads |
+
+With the default `mink=0`, BBDuk does not rescue candidates using k-mers shorter than the marker-specific `k` at read ends. A read supported only by a short terminal overlap may therefore be excluded before alignment. Set `--mink-*` to a positive value to enable shorter terminal k-mers.
 
 Output:
 
@@ -474,6 +477,36 @@ Output:
 Uses one `minimap2` process per sample-marker task to align extracted R1/R2 reads together and writes a mate-labeled PAF file. Query IDs are normalized internally to `/1` and `/2` mate suffixes so the Polars parser can pair mates by read ID and arbitrate mates from one PAF.
 
 PAF is used because this workflow quantifies marker-read support and taxonomic assignment, not insert-size or genome-coordinate paired-end evidence.
+
+R1 and R2 are handled as follows:
+
+```text
+raw R1 --BBDuk independently--> marker R1 --label query /1--\
+                                                               > minimap2 -x sr
+raw R2 --BBDuk independently--> marker R2 --label query /2--/
+                                                      | adjacent matching IDs: paired-end mapping
+                                                      | otherwise: single-end mapping
+                                                      v
+                                                per-read PAF records
+                                                      |
+                                    best hit per mate, regrouped by read ID
+                                                      |
+                                           R1/R2 pair arbitration
+```
+
+Minimap2 receives R1 and R2 as two query files under the `sr` preset. Adjacent reads with matching normalized IDs can therefore be mapped as a paired-end fragment, while independently extracted reads without an adjacent matching mate can still be mapped as single-end reads. PAF contains one record per read alignment and no SAM-style mate fields, so the abundance step does not use insert size or mate-coordinate evidence; it regroups records by normalized read ID and performs its own R1/R2 arbitration. The workflow does not align the 5' and 3' portions of a read separately.
+
+Minimap2 performs a local alignment of each complete read. Unaligned sequence may remain at either end:
+
+```text
+query: 5' [unaligned end] [------ aligned block ------] [unaligned end] 3'
+                           ^ identity and aln_len ^
+          <------------- query_len; qcov uses aligned query span ------------->
+```
+
+The abundance step calculates `qcov = (query_end - query_start) / query_len`; the default `qcov >= 0.60` permits up to 40% of the query to fall outside the aligned span, provided the alignment also passes the minimum identity and 80 bp alignment-length thresholds. Identity is calculated only from the aligned block as `matches / aln_len`.
+
+There is no explicit requirement that an alignment touch either end of the query or reference. The parser does not use PAF target start/end coordinates and applies no target-coverage threshold, so a qualifying local hit at a reference end is retained like any other hit.
 
 | Option | Default | Meaning |
 |---|---:|---|
@@ -542,9 +575,185 @@ all.marker_rpm.assignment_qc.tsv
 
 ## Extract Reads For Lineage Validation
 
-Use `scripts/extract_lineage_reads_assemble.py` to pull out all marker reads assigned to one lineage and prepare sequence-level validation inputs.
+Use `scripts/extract_lineage_reads_assemble.py` to recover marker reads assigned to a lineage, orient them consistently, and optionally assemble the pooled reads with minimap2 and miniasm. The script can also skip lineage selection and assemble an existing `merged_segments.fq.gz` directly.
 
-Example:
+### Operating modes
+
+| Mode | Required argument | What it does |
+|---|---|---|
+| lineage extraction | `--lineage STR` | reads a completed pipeline output, reproduces PAF filtering and pair assignment, extracts matching reads, then optionally assembles them |
+| assembly only | `--segments-fastq FILE` | skips the manifest, taxonomy, PAF, and marker-FASTQ stages and assembles the supplied FASTQ |
+
+Lineage extraction follows this flow:
+
+```text
+sample_manifest.tsv + run_config.tsv + taxonomy TSV
+                         |
+                         v
+03_align/<marker>/<sample>.<marker>.pe.paf
+                         |
+              apply saved alignment thresholds
+                         |
+              choose one best hit per mate
+                         |
+         assigned pair arbitration or mate-hit filter
+                         |
+                         v
+02_marker_reads/...R1/R2.fq.gz ---> selected_reads.tsv
+                         |                    |
+                         |                    v
+                         +----------> extract selected records
+                                              |
+                         original R1/R2 FASTQ + oriented merged FASTQ/FASTA
+                                              |
+                                      minimap2 all-vs-all
+                                              |
+                                            miniasm
+                                              |
+                                  GFA + exported FASTA contigs
+```
+
+### Input requirements
+
+In lineage-extraction mode, `--outdir` must be a completed `metamarker_profile` output containing:
+
+```text
+OUTDIR/
+├── sample_manifest.tsv
+├── run_config.tsv
+├── 02_marker_reads/<MARKER>/<SAMPLE>.<MARKER>.R1.fq.gz
+├── 02_marker_reads/<MARKER>/<SAMPLE>.<MARKER>.R2.fq.gz
+└── 03_align/<MARKER>/<SAMPLE>.<MARKER>.pe.paf
+```
+
+The taxonomy path is taken from `run_config.tsv` unless `--taxonomy FILE` overrides it. The taxonomy TSV must contain `ref_id`, `marker`, `euk_group`, and all seven rank columns from `domain` through `species`; `euk_group` must not be empty. The manifest must contain `sample_id`. PAF query IDs must end in `/1` or `/2`, because the suffix is used to identify the mate and is stripped to recover the pair ID.
+
+Assembly-only mode expects a standard four-line FASTQ, normally the gzip-compressed `merged_segments.fq.gz` written by this script. `minimap2` and `miniasm` must be in `PATH` when `--assembler miniasm` is selected. They are not required with `--assembler none`.
+
+### Selection details
+
+For each selected sample-marker PAF, the script:
+
+1. Discards malformed records, targets absent from the taxonomy table, and targets belonging to a different marker.
+2. Calculates `identity = matches / aln_len` and `qcov = (query_end - query_start) / query_len`.
+3. Applies `min_identity`, `min_aln_len`, `min_qcov`, and `min_mapq` from `OUTDIR/run_config.tsv`. Missing settings fall back to the main workflow defaults: identity `0.97/0.97/0.95`, alignment length `80/80/80`, qcov `0.60/0.60/0.60` for 16S/18S/ITS, and MAPQ `0`.
+4. Keeps one best hit for each pair ID and mate, ordered by identity, aligned length, matching bases, MAPQ, qcov, target length, and finally lexical target ID.
+5. Applies the requested lineage selection mode.
+
+The script has no separate CLI flags for these alignment thresholds; lineage extraction intentionally reuses the values recorded by the main run.
+
+| `--mode` | Selection behavior |
+|---|---|
+| `assigned` (default) | reproduces abundance assignment: chooses the better mate classification for each pair and, when that assignment matches the requested lineage, retains every mate in the pair that has a passing hit |
+| `mate-hit` | evaluates each mate independently and retains only mates whose own best hit matches the requested lineage |
+
+In `assigned` mode, a discordant pair follows the better mate using the same comparison fields; R1 wins only if all biological comparison fields tie. `read_weight` is the number of passing mates in that assigned pair. In `mate-hit` mode, every selected row has `read_weight=1`.
+
+`--lineage` is tested against both the short value in the selected `--rank` column and the complete prefixed lineage through that rank. It may therefore be either:
+
+```text
+Vibrio
+d__Bacteria;p__Pseudomonadota;c__Gammaproteobacteria;o__Vibrionales;f__Vibrionaceae;g__Vibrio
+```
+
+Matching is exact by default. Use `--match contains` for substring matching, `--match regex` for a Python regular expression, and `--ignore-case` for case-insensitive matching.
+
+### Sequence extraction and orientation
+
+Selected records are recovered by normalized read ID from the Step 02 marker FASTQs. Output headers are rewritten as:
+
+```text
+@<sample_id>|<marker>|<mate>|<pair_id>
+```
+
+`reads.R1.fq.gz` and `reads.R2.fq.gz` preserve the original read sequence and quality orientation. By default, reads whose best PAF hit is on the minus strand are reverse-complemented in `merged_segments.fq.gz` and `merged_segments.fa`; their quality strings are reversed as well. This puts the pooled assembly reads in the reference-hit orientation. Use `--no-orient` to keep their original orientation in the merged files.
+
+If a selected PAF read cannot be found in the marker FASTQ, the script emits a warning and continues. If no reads match the requested lineage, it exits successfully after writing header-only tables and empty FASTQ/FASTA outputs; assembly is skipped.
+
+### Assembly details
+
+With the default assembly settings, the script runs:
+
+```bash
+minimap2 -x ava-ont -t 4 merged_segments.fq.gz merged_segments.fq.gz > miniasm.overlaps.paf
+miniasm -f merged_segments.fq.gz miniasm.overlaps.paf > miniasm.gfa
+```
+
+This is reference-free de novo OLC assembly. The SILVA/UNITE reference is used upstream to select the lineage reads, but no reference sequence is passed to minimap2 overlap discovery or miniasm:
+
+```text
+merged reads --all-vs-all overlap--> overlap PAF --layout/string graph--> de novo unitigs
+```
+
+Additional tokens from `--minimap2-opts` are inserted before the two FASTQ arguments. Additional tokens from `--miniasm-opts` are inserted before `-f`; quote each option string as one shell argument. GFA `S` records are exported to `miniasm_contigs.fa`. `--min-contig-len` filters this FASTA export only: it does not change overlap detection or graph construction.
+
+Miniasm performs overlap-layout assembly without a polishing step. A successful run can therefore produce zero exported contigs when the input reads do not form a usable overlap graph, and the resulting sequences should be treated as validation/inspection outputs rather than polished consensus sequences.
+
+Miniasm and the minimap2 `ava-ont` preset were designed for long noisy reads. Minimap2's own documentation warns that it does not work well for short-read overlap, and miniasm defaults to a 1000 bp minimum mapping span (`-s 1000`). For typical 100-300 bp marker reads, the default settings will usually be too stringent. The following is an experimental short-overlap starting point, not a universal validated preset:
+
+```bash
+python3 scripts/extract_lineage_reads_assemble.py \
+  --outdir metamarker_profile_out \
+  --rank genus \
+  --lineage "Targetus" \
+  --markers 16S \
+  --assembler miniasm \
+  --overlap-preset ava-ont \
+  --minimap2-opts "-k 11 -w 5 -m 20" \
+  --miniasm-opts "-m 40 -s 40 -c 2"
+```
+
+Here `-s 40` lowers miniasm's minimum mapping span/overlap scale, `-m 40` requires at least 40 matching bases, and `-c 2` lowers minimum read coverage during read selection. These permissive values increase false-overlap risk, especially among conserved marker regions or mixed strains, so inspect the overlap graph, read-to-contig coverage, and conflicting bases before accepting a unitig.
+
+### Parameters
+
+Input and lineage matching:
+
+| Option | Default | Description |
+|---|---:|---|
+| `--lineage STR` | none | lineage value or full lineage path; required unless `--segments-fastq` is used |
+| `--segments-fastq FILE` | none | existing merged FASTQ; enables assembly-only mode |
+| `--outdir DIR` | `metamarker_profile_out` | completed main-pipeline output directory |
+| `--taxonomy FILE` | from `run_config.tsv` | override taxonomy TSV |
+| `--rank RANK` | `species` | rank to match: `domain,phylum,class,order,family,genus,species` |
+| `--markers LIST` | from run config | comma-separated subset of `16S,18S,ITS`; falls back to all three when absent from the config |
+| `--sample-id LIST` | all samples | comma-separated sample IDs |
+| `--mode MODE` | `assigned` | `assigned` or `mate-hit` selection semantics described above |
+| `--match MODE` | `exact` | `exact`, `contains`, or `regex` |
+| `--ignore-case` | off | case-insensitive lineage matching |
+| `--output-dir DIR` | generated | lineage mode: `OUTDIR/lineage_extract/<rank>_<safe_lineage>`; assembly-only mode: input FASTQ directory |
+
+For the generated directory name, characters outside letters, digits, `.`, `_`, and `-` are replaced with `_`; leading/trailing punctuation is removed and the lineage component is limited to 80 characters. This sanitization affects the directory name only, not lineage matching.
+
+Assembly:
+
+| Option | Default | Description |
+|---|---:|---|
+| `--no-orient` | off | do not orient merged reads by their best PAF strand; lineage mode only |
+| `--assembler NAME` | `miniasm` | `miniasm` to assemble or `none` to stop after extraction |
+| `--assembly-threads INT` | `4` | minimap2 overlap-search threads; does not control PAF parsing |
+| `--overlap-preset STR` | `ava-ont` | minimap2 all-vs-all preset |
+| `--minimap2-opts STR` | empty | extra minimap2 overlap options, quoted as one string |
+| `--miniasm-opts STR` | empty | extra miniasm options, quoted as one string |
+| `--min-contig-len INT` | `0` | minimum GFA segment length exported to FASTA |
+
+Runtime, resume, and help:
+
+| Option | Default | Description |
+|---|---:|---|
+| `--jobs INT` | `4` | parallel sample-marker PAF parsing workers; FASTQ extraction is not parallelized by this setting |
+| `--force` | off | recompute completed stages and overwrite their outputs |
+| `--no-resume` | off | disable checkpoint-based stage skipping for this run |
+| `--quiet` | off | suppress the run-plan panel and progress bars |
+| `--help-input` | - | show detailed input requirements and exit; `--help_input` is an alias |
+| `--help-default` | - | show inherited thresholds and default commands; `--help_default` is an alias |
+| `-h`, `--help` | - | show the full CLI reference |
+
+Resume is enabled by default. A stage is skipped only when `extract_lineage_reads_assemble.log` contains its `STAGE_DONE` marker and every expected output for that stage exists. `--force` and `--no-resume` both cause stages to run again; `--force` explicitly requests replacement of completed results.
+
+### Usage examples
+
+Extract one genus from 16S data and assemble it:
 
 ```bash
 python3 scripts/extract_lineage_reads_assemble.py \
@@ -554,44 +763,220 @@ python3 scripts/extract_lineage_reads_assemble.py \
   --markers 16S \
   --jobs 8 \
   --assembler miniasm \
-  --assembly-threads 8
+  --assembly-threads 8 \
+  --minimap2-opts "-k 11 -w 5 -m 20" \
+  --miniasm-opts "-m 40 -s 40 -c 2"
 ```
 
-The script reuses the same PAF filters and R1/R2 arbitration rules as the abundance step. In default `--mode assigned`, reads are selected from pairs assigned to the requested lineage after pair arbitration. This matches the abundance table: single-end reads are retained, and discordant R1/R2 pairs follow the better mate. For a stricter annotation check, use `--mode mate-hit` to keep only mates whose own best hit matches the lineage.
+Keep only mates whose own hit contains the requested genus, limit the scan to two samples, and stop after extraction:
 
-`--lineage` accepts either the short value at `--rank` or the complete lineage path from `all.marker_rpm.<rank>.long.tsv`. `selected_reads.tsv` reports both short rank labels and complete lineage paths for mate-level and assigned classifications.
-
-Main outputs:
-
-```text
-lineage_extract/<rank>_<lineage>/
-├── reads.R1.fq.gz
-├── reads.R2.fq.gz
-├── merged_segments.fq.gz
-├── merged_segments.fa
-├── miniasm.overlaps.paf
-├── miniasm.gfa
-├── miniasm_contigs.fa
-├── assembly_summary.tsv
-├── selected_reads.tsv
-├── summary.tsv
-├── run_status.tsv
-└── extract_lineage_reads_assemble.log
+```bash
+python3 scripts/extract_lineage_reads_assemble.py \
+  --outdir metamarker_profile_out \
+  --rank genus \
+  --lineage "Target" \
+  --match contains \
+  --mode mate-hit \
+  --sample-id sample01,sample02 \
+  --markers 16S,18S \
+  --assembler none
 ```
 
-`merged_segments.fq.gz` is the required assembly input. It contains the selected R1/R2 read pool, oriented by the best PAF strand before assembly. With `--assembler miniasm`, the script runs `minimap2` all-vs-all overlap search on `merged_segments.fq.gz`, sends the resulting PAF to `miniasm`, and exports GFA segments to `miniasm_contigs.fa`.
+Match a complete lineage copied from `all.marker_rpm.genus.long.tsv`:
 
-The script uses Rich help, colored run logs, progress bars, parallel PAF parsing with `--jobs`, and minimap2 threading with `--assembly-threads`. Resume is enabled by default: a stage is skipped only when the run log contains its completion marker and the expected output files exist. Use `--force` to recompute, `--no-resume` to disable checkpoint checks, `--help_input` for exact input format requirements, and `--help_default` for default parameters.
+```bash
+python3 scripts/extract_lineage_reads_assemble.py \
+  --outdir metamarker_profile_out \
+  --rank genus \
+  --lineage 'd__Bacteria;p__Pseudomonadota;c__Gammaproteobacteria;o__Vibrionales;f__Vibrionaceae;g__Vibrio'
+```
 
-You can also assemble an existing merged segments file directly:
+Assemble an existing merged FASTQ without repeating lineage extraction:
 
 ```bash
 python3 scripts/extract_lineage_reads_assemble.py \
   --segments-fastq metamarker_profile_out/lineage_extract/genus_Targetus/merged_segments.fq.gz \
   --assembler miniasm \
   --overlap-preset ava-ont \
-  --miniasm-opts "-m 40 -s 40"
+  --minimap2-opts "-k 11 -w 5 -m 20" \
+  --miniasm-opts "-m 40 -s 40 -c 2" \
+  --min-contig-len 0 \
+  --force
 ```
+
+### Outputs
+
+Lineage-extraction mode writes the selection tables and extracted sequence files. Both modes write the assembly files when miniasm runs; assembly-only mode otherwise writes just its assembly outputs, run status, and logs.
+
+| Output | Description |
+|---|---|
+| `selected_reads.tsv` | one row per selected mate, including mate-level and assigned taxonomy, best-hit metrics, strand, target, and read weight |
+| `summary.tsv` | selected pair/read counts by sample and marker |
+| `reads.R1.fq.gz`, `reads.R2.fq.gz` | selected mate reads in their original orientation |
+| `merged_segments.fq.gz` | pooled selected reads, oriented by best-hit strand unless `--no-orient` is set; miniasm input |
+| `merged_segments.fa` | FASTA representation of the oriented pooled reads with target and strand metadata |
+| `miniasm.overlaps.paf` | minimap2 all-vs-all overlaps |
+| `miniasm.gfa` | miniasm assembly graph |
+| `miniasm_contigs.fa` | GFA segments passing `--min-contig-len` |
+| `assembly_summary.tsv` | assembly input count, overlap-line count, contig count, total/longest bases, options, and elapsed time |
+| `run_status.tsv` | final mode, status, selection counts, assembler, and elapsed time |
+| `extract_lineage_reads_assemble.log` | stage starts, completion markers, resume decisions, counts, rates, and warnings |
+| `minimap2.overlap.log`, `miniasm.log` | exact external command and stderr/runtime logs |
+
+### De novo OLC assembly, BAM coverage, and Geneious Prime
+
+The assembly and coverage steps have different roles and must remain in this order:
+
+```text
+merged_segments.fq.gz
+        |
+        | 1. all-vs-all read overlap; no reference
+        v
+miniasm.overlaps.paf
+        |
+        | 2. miniasm layout/string graph; no reference
+        v
+miniasm.gfa --> miniasm_contigs.fa       de novo OLC result
+                         |
+                         | 3. map the original reads back to the new contigs
+                         v
+                  sorted BAM + BAI
+                         |
+                         v
+              contig coverage and Geneious inspection
+```
+
+The BAM is generated only after de novo assembly. Mapping reads back to the assembled contigs measures contig support and coverage; it does not make the assembly reference-guided. The SILVA/UNITE reference FASTA must not be supplied to the OLC or BAM commands below.
+
+#### 1. Run de novo OLC
+
+For typical short marker reads, start with explicitly reduced overlap thresholds and use a separate directory for each marker and, when per-sample contigs are required, each sample:
+
+```bash
+python3 scripts/extract_lineage_reads_assemble.py \
+  --outdir metamarker_profile_out \
+  --rank genus \
+  --lineage "Targetus" \
+  --markers 16S \
+  --sample-id sample01 \
+  --output-dir metamarker_profile_out/lineage_extract/genus_Targetus_16S_sample01 \
+  --assembler miniasm \
+  --assembly-threads 8 \
+  --overlap-preset ava-ont \
+  --minimap2-opts "-k 11 -w 5 -m 20" \
+  --miniasm-opts "-m 40 -s 40 -c 2" \
+  --min-contig-len 0
+```
+
+Omit `--sample-id` only when a pooled, cross-sample assembly is intentional. Pooling samples can merge closely related strains or taxa into one graph and can create branches, collapsed regions, or chimeric unitigs.
+
+Check that OLC produced overlaps, graph segments, and non-empty contigs:
+
+```bash
+EXTRACT_DIR=metamarker_profile_out/lineage_extract/genus_Targetus_16S_sample01
+
+wc -l "$EXTRACT_DIR/miniasm.overlaps.paf"
+grep -c '^S' "$EXTRACT_DIR/miniasm.gfa"
+seqkit stats "$EXTRACT_DIR/merged_segments.fq.gz" "$EXTRACT_DIR/miniasm_contigs.fa"
+```
+
+`assembly_summary.tsv` records the input-read, overlap-line, contig, total-base, and longest-contig counts. Zero contigs means no usable OLC graph was produced; do not proceed to BAM generation until the read set and overlap settings have been reviewed.
+
+#### 2. Map reads back to de novo contigs and generate BAM
+
+The server-side commands require `minimap2`, `samtools`, and standard `tar`/SSH tools. `-ax sr` below is appropriate for short marker reads; use a mapping preset appropriate to the actual read technology when the extracted segments are long reads.
+
+```bash
+set -euo pipefail
+
+EXTRACT_DIR=metamarker_profile_out/lineage_extract/genus_Targetus_16S_sample01
+CONTIGS="$EXTRACT_DIR/miniasm_contigs.fa"
+READS="$EXTRACT_DIR/merged_segments.fq.gz"
+GENEIOUS_DIR="$EXTRACT_DIR/geneious"
+mkdir -p "$GENEIOUS_DIR"
+
+if [ ! -s "$CONTIGS" ]; then
+  printf 'No de novo contigs found: %s\n' "$CONTIGS" >&2
+  exit 1
+fi
+
+minimap2 \
+  -ax sr \
+  --secondary=no \
+  -t 8 \
+  "$CONTIGS" \
+  "$READS" \
+  | samtools sort \
+      -@ 4 \
+      -o "$GENEIOUS_DIR/reads_to_denovo_contigs.sorted.bam" \
+      -
+
+samtools index "$GENEIOUS_DIR/reads_to_denovo_contigs.sorted.bam"
+samtools quickcheck -v "$GENEIOUS_DIR/reads_to_denovo_contigs.sorted.bam"
+```
+
+This BAM is coordinate-sorted against `miniasm_contigs.fa`. `--secondary=no` prevents secondary mappings from inflating visual coverage, although MAPQ and ambiguous regions should still be inspected. `samtools quickcheck -v` prints nothing when the file passes its basic integrity checks.
+
+#### 3. Export contig coverage
+
+```bash
+samtools flagstat \
+  "$GENEIOUS_DIR/reads_to_denovo_contigs.sorted.bam" \
+  > "$GENEIOUS_DIR/alignment.flagstat.txt"
+
+samtools coverage \
+  "$GENEIOUS_DIR/reads_to_denovo_contigs.sorted.bam" \
+  > "$GENEIOUS_DIR/contig_coverage.summary.tsv"
+
+samtools depth \
+  -aa \
+  "$GENEIOUS_DIR/reads_to_denovo_contigs.sorted.bam" \
+  > "$GENEIOUS_DIR/contig_coverage.per_base.tsv"
+```
+
+`contig_coverage.summary.tsv` reports covered bases, percent covered, and mean depth for each de novo contig. `contig_coverage.per_base.tsv` contains contig ID, 1-based position, and depth, including zero-depth positions. These are read-to-contig validation metrics, not coverage against SILVA/UNITE. See the official [`samtools coverage`](https://www.htslib.org/doc/samtools-coverage.html) and [`samtools depth`](https://www.htslib.org/doc/samtools-depth.html) manuals for optional MAPQ/base-quality filters.
+
+#### 4. Package and download locally
+
+```bash
+cp "$CONTIGS" "$GENEIOUS_DIR/"
+cp "$EXTRACT_DIR/miniasm.gfa" "$GENEIOUS_DIR/"
+cp "$EXTRACT_DIR/miniasm.overlaps.paf" "$GENEIOUS_DIR/"
+cp "$EXTRACT_DIR/assembly_summary.tsv" "$GENEIOUS_DIR/"
+cp "$READS" "$GENEIOUS_DIR/"
+cp "$EXTRACT_DIR/selected_reads.tsv" "$GENEIOUS_DIR/"
+
+tar -czf "$EXTRACT_DIR/geneious_denovo_olc_bundle.tar.gz" \
+  -C "$GENEIOUS_DIR" .
+```
+
+Run this on the local computer, replacing the login and absolute path:
+
+```bash
+scp user@server:/absolute/path/to/genus_Targetus_16S_sample01/geneious_denovo_olc_bundle.tar.gz .
+mkdir -p geneious_Targetus_16S_sample01
+tar -xzf geneious_denovo_olc_bundle.tar.gz -C geneious_Targetus_16S_sample01
+```
+
+For a resumable transfer:
+
+```bash
+rsync -avP \
+  user@server:/absolute/path/to/genus_Targetus_16S_sample01/geneious/ \
+  ./geneious_Targetus_16S_sample01/
+```
+
+#### 5. Inspect or repeat de novo assembly in Geneious
+
+1. Keep `reads_to_denovo_contigs.sorted.bam.bai` beside its BAM. Import `miniasm_contigs.fa` and `reads_to_denovo_contigs.sorted.bam` together; if Geneious asks for the sequence used by the BAM, select `miniasm_contigs.fa`.
+2. Open the mapped contig document. In **Graphs**, enable **Coverage**, **Identity**, and optionally **Sequence Logo**. Coverage graph values can be exported as CSV. Use **Annotate & Predict > Find Low/High Coverage** to mark unsupported or unusually deep regions.
+3. Inspect contig ends, abrupt coverage changes, conflicting bases, and reads with low MAPQ. These are common signs of weak overlaps, collapsed conserved regions, mixed strains, or chimeric layout.
+4. To perform an independent de novo assembly in Geneious, import `merged_segments.fq.gz`, select the read list, and run **De Novo Assemble** without selecting a reference. Treat this file as an unpaired read pool.
+5. Do not use **Map to Reference** for the requested assembly, and do not use pairwise/multiple alignment as a substitute for assembly. Map to Reference is reference-guided; multiple alignment places homologous sequences into columns but does not perform OLC contig construction.
+
+Geneious supports BAM import and displays coverage in its contig viewer; see the [Geneious import formats](https://help.geneious.com/hc/en-us/articles/360045072251-What-data-file-types-can-be-imported), [Assembly and Mapping manual](https://manual.geneious.com/en/latest/AssemblyMapping.html), and [alignment versus assembly explanation](https://help.geneious.com/hc/en-us/articles/360045072591-What-s-the-difference-between-Pairwise-Multiple-alignment-de-novo-Assembly-and-Map-to-Reference).
+
+Miniasm is explicitly an OLC-based de novo assembler that consumes all-vs-all mappings and produces a layout/string graph, but it has no consensus step and was designed for long noisy reads. For short marker reads, the permissive overlap parameters above are experimental; validate every retained contig with the read-back BAM and consider a short-read de novo assembler when OLC overlap specificity is inadequate. See the [miniasm documentation](https://github.com/lh3/miniasm) and [minimap2 overlap notes](https://github.com/lh3/minimap2/blob/master/cookbook.md#read-overlap).
 
 ---
 
