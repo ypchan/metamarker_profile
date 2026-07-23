@@ -87,7 +87,7 @@ from .alignment import read_bam_best_hits as stream_bam_best_hits
 PROGRAM = Path(sys.argv[0]).name
 
 SILVA_REF_PREFIX = "SILVA_138.2_SSURef_NR99_tax_silva"
-UNITE_REF_PREFIX = "UNITE_public_19.02.2025"
+UNITE_REF_PREFIX = "UNITE_public_all_19.02.2025"
 
 DEFAULT_OUTDIR = "metamarker_profile_out"
 DEFAULT_STEPS = "all"

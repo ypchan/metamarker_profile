@@ -152,7 +152,7 @@ Place the two raw downloads under `raw_refs/` using exactly these names:
 ```text
 raw_refs/
 ├── SILVA_138.2_SSURef_NR99_tax_silva.fasta.gz
-└── UNITE_public_19.02.2025.fasta.gz
+└── UNITE_public_all_19.02.2025.fasta.gz
 ```
 
 The [Reference database](#reference-database) section contains the SILVA download command and the UNITE instructions. Once both files are present, build processed FASTA files, the combined taxonomy table, and all minibwa indexes:
@@ -160,7 +160,7 @@ The [Reference database](#reference-database) section contains the SILVA downloa
 ```bash
 python3 scripts/build_ref_files.py \
   --silva raw_refs/SILVA_138.2_SSURef_NR99_tax_silva.fasta.gz \
-  --unite raw_refs/UNITE_public_19.02.2025.fasta.gz \
+  --unite raw_refs/UNITE_public_all_19.02.2025.fasta.gz \
   --outdir refs \
   --threads 8 \
   --index-jobs 1 \
@@ -176,7 +176,7 @@ test -s refs/SILVA_138.2_SSURef_NR99_tax_silva.dna.arc_bac.shortid.fasta
 test -s refs/SILVA_138.2_SSURef_NR99_tax_silva.dna.arc_bac.shortid.fasta.l2b
 test -s refs/SILVA_138.2_SSURef_NR99_tax_silva.dna.arc_bac.shortid.fasta.mbw
 test -s refs/SILVA_138.2_SSURef_NR99_tax_silva.dna.euk.shortid.fasta
-test -s refs/UNITE_public_19.02.2025.shortid.fasta
+test -s refs/UNITE_public_all_19.02.2025.shortid.fasta
 test -s refs/ref_taxonomy.tsv
 
 metamarker_profile --check-deps --ref-dir refs --markers 16S,18S,ITS
@@ -454,9 +454,9 @@ refs/
 ├── SILVA_138.2_SSURef_NR99_tax_silva.dna.euk.shortid.fasta
 ├── SILVA_138.2_SSURef_NR99_tax_silva.dna.euk.shortid.fasta.l2b
 ├── SILVA_138.2_SSURef_NR99_tax_silva.dna.euk.shortid.fasta.mbw
-├── UNITE_public_19.02.2025.shortid.fasta
-├── UNITE_public_19.02.2025.shortid.fasta.l2b
-├── UNITE_public_19.02.2025.shortid.fasta.mbw
+├── UNITE_public_all_19.02.2025.shortid.fasta
+├── UNITE_public_all_19.02.2025.shortid.fasta.l2b
+├── UNITE_public_all_19.02.2025.shortid.fasta.mbw
 └── ref_taxonomy.tsv
 ```
 
@@ -505,25 +505,25 @@ gzip -t raw_refs/SILVA_138.2_SSURef_NR99_tax_silva.dna.fasta.gz
 Open the official [UNITE Resources page](https://unite.ut.ee/repository.php), find **Full "UNITE+INSD" dataset**, and select the **Fungi** release dated 19.02.2025 (DOI `10.15156/BIO/3301227`). Extract the downloaded archive if necessary, keep its FASTA file, gzip it if necessary, and save it as:
 
 ```text
-raw_refs/UNITE_public_19.02.2025.fasta.gz
+raw_refs/UNITE_public_all_19.02.2025.fasta.gz
 ```
 
 For an uncompressed downloaded FASTA, compress and rename it without deleting the source first:
 
 ```bash
 gzip -c /path/to/downloaded_UNITE.fasta \
-  > raw_refs/UNITE_public_19.02.2025.fasta.gz
+  > raw_refs/UNITE_public_all_19.02.2025.fasta.gz
 ```
 
 The current `build_ref_files.py` implementation assigns `euk_group=Fungi` to every UNITE record. Do not substitute the all-eukaryotes release (`10.15156/BIO/3301228`) unless the builder and downstream grouping logic are updated accordingly; otherwise non-fungal records would be mislabeled as fungi.
 
-The local name also matters because the default main-pipeline reference path is derived from `UNITE_public_19.02.2025`. If a different fungal UNITE release is used, either rename the processed bundle consistently or pass `--ref-its`, `--index-its`, and `--taxonomy` explicitly to the main command. Always record the actual release in the analysis methods.
+The local name also matters because the default main-pipeline reference path is derived from `UNITE_public_all_19.02.2025`. If a different fungal UNITE release is used, either rename the processed bundle consistently or pass `--ref-its`, `--index-its`, and `--taxonomy` explicitly to the main command. Always record the actual release in the analysis methods.
 
 Verify both downloads before starting the long reference build:
 
 ```bash
 gzip -t raw_refs/SILVA_138.2_SSURef_NR99_tax_silva.fasta.gz
-gzip -t raw_refs/UNITE_public_19.02.2025.fasta.gz
+gzip -t raw_refs/UNITE_public_all_19.02.2025.fasta.gz
 ```
 
 ### Build the complete processed reference bundle (recommended)
@@ -533,7 +533,7 @@ From the repository root, run:
 ```bash
 python3 scripts/build_ref_files.py \
   --silva raw_refs/SILVA_138.2_SSURef_NR99_tax_silva.fasta.gz \
-  --unite raw_refs/UNITE_public_19.02.2025.fasta.gz \
+  --unite raw_refs/UNITE_public_all_19.02.2025.fasta.gz \
   --outdir refs \
   --threads 8 \
   --index-jobs 1 \
@@ -557,14 +557,14 @@ Reference processing logs are written under `refs/logs/`. Existing outputs are n
 # Build FASTA and taxonomy only; add indexes later.
 python3 scripts/build_ref_files.py \
   --silva raw_refs/SILVA_138.2_SSURef_NR99_tax_silva.fasta.gz \
-  --unite raw_refs/UNITE_public_19.02.2025.fasta.gz \
+  --unite raw_refs/UNITE_public_all_19.02.2025.fasta.gz \
   --outdir refs \
   --skip-index
 
 # Show exact progress totals at the cost of one extra FASTA pass.
 python3 scripts/build_ref_files.py \
   --silva raw_refs/SILVA_138.2_SSURef_NR99_tax_silva.fasta.gz \
-  --unite raw_refs/UNITE_public_19.02.2025.fasta.gz \
+  --unite raw_refs/UNITE_public_all_19.02.2025.fasta.gz \
   --outdir refs \
   --count-records \
   --index-jobs 1 \
@@ -591,7 +591,7 @@ REF_DIR="refs"
 
 minibwa index -t 8 "$REF_DIR/SILVA_138.2_SSURef_NR99_tax_silva.dna.arc_bac.shortid.fasta"
 minibwa index -t 8 "$REF_DIR/SILVA_138.2_SSURef_NR99_tax_silva.dna.euk.shortid.fasta"
-minibwa index -t 8 "$REF_DIR/UNITE_public_19.02.2025.shortid.fasta"
+minibwa index -t 8 "$REF_DIR/UNITE_public_all_19.02.2025.shortid.fasta"
 ```
 
 Use `--index-jobs` for concurrent FASTA indexes, `--index-threads` for minibwa threads per index, or `--skip-index` to create only FASTA/taxonomy files. Index construction can use substantial memory, so keep `--index-jobs 1` when memory is limited.
