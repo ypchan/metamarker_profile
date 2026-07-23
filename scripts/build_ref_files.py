@@ -6,7 +6,7 @@ This script prepares reference files for metamarker profiling workflows:
   * SILVA SSURef -> DNA FASTA split into arc/bac 16S and eukaryotic 18S
   * UNITE ITS    -> short-id ITS FASTA
   * taxonomy TSV -> ref_id, marker, domain, euk_group, phylum, class, order, family, genus, species
-  * minimap2 indexes, optionally built in parallel
+  * minibwa indexes, optionally built in parallel
 
 Features:
 
@@ -14,7 +14,7 @@ Features:
   * grouped, readable command-line help
   * timestamped log file
   * threaded record preparation
-  * parallel minimap2 index building
+  * parallel minibwa index building
   * explicit organelle filtering summary
 """
 
@@ -454,7 +454,8 @@ def expected_output_paths(args: argparse.Namespace) -> list[Path]:
             outdir / f"{base}.euk.taxonomy.tsv",
         ])
         if not args.skip_index:
-            paths.extend(Path(f"{fasta}.mmi") for fasta in silva_fastas)
+            for fasta in silva_fastas:
+                paths.extend([Path(f"{fasta}.l2b"), Path(f"{fasta}.mbw")])
 
     if args.unite:
         base = strip_fasta_suffix(args.unite)
@@ -464,7 +465,7 @@ def expected_output_paths(args: argparse.Namespace) -> list[Path]:
             outdir / f"{base}.taxonomy.tsv",
         ])
         if not args.skip_index:
-            paths.append(Path(f"{unite_fasta}.mmi"))
+            paths.extend([Path(f"{unite_fasta}.l2b"), Path(f"{unite_fasta}.mbw")])
 
     if not args.skip_combined:
         paths.append(args.combined_taxonomy or (outdir / "ref_taxonomy.tsv"))
@@ -1021,54 +1022,58 @@ def write_combined_taxonomy(path: Path, records: Iterable[RefTaxonomy], force: b
     return count
 
 
-def build_one_minimap2_index(
+def build_one_minibwa_index(
     fasta: Path,
     force: bool,
-    minimap2_path: str,
+    minibwa_path: str,
+    index_threads: int,
     logger: logging.Logger,
-) -> Path | None:
+) -> list[Path]:
     if not fasta.exists() or fasta.stat().st_size == 0:
-        logger.warning("Skipping minimap2 index for empty FASTA: %s", fasta)
-        return None
+        logger.warning("Skipping minibwa index for empty FASTA: %s", fasta)
+        return []
 
-    index = Path(f"{fasta}.mmi")
-    ensure_can_write(index, force)
-    cmd = [minimap2_path, "-d", str(index), str(fasta)]
-    logger.info("Building minimap2 index: %s", index)
+    indexes = [Path(f"{fasta}.l2b"), Path(f"{fasta}.mbw")]
+    for index in indexes:
+        ensure_can_write(index, force)
+    cmd = [minibwa_path, "index", "-t", str(index_threads), str(fasta)]
+    logger.info("Building minibwa index prefix: %s", fasta)
     logger.debug("CMD: %s", " ".join(map(str, cmd)))
     subprocess.run(cmd, check=True)
-    return index
+    missing = [path for path in indexes if not path.is_file() or path.stat().st_size == 0]
+    if missing:
+        die("minibwa did not create expected index component(s): " + ", ".join(map(str, missing)))
+    return indexes
 
 
-def build_minimap2_indexes(
+def build_minibwa_indexes(
     fastas: list[Path],
     force: bool,
     index_jobs: int,
-    minimap2_path: str,
+    index_threads: int,
+    minibwa_path: str,
     progress,  # noqa: ANN001
     logger: logging.Logger,
 ) -> list[Path]:
     if not fastas:
         return []
 
-    mm2 = shutil.which(minimap2_path) if os.sep not in minimap2_path else minimap2_path
-    if mm2 is None:
-        die("minimap2 not found in PATH. Install it or rerun with --skip-index.")
+    mb = shutil.which(minibwa_path) if os.sep not in minibwa_path else minibwa_path
+    if mb is None:
+        die("minibwa not found in PATH. Install it or rerun with --skip-index.")
 
-    task_id = progress.add_task("minimap2 indexing", total=len(fastas))
+    task_id = progress.add_task("minibwa indexing", total=len(fastas))
     built: list[Path] = []
     workers = max(1, min(index_jobs, len(fastas)))
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
         future_to_fasta = {
-            executor.submit(build_one_minimap2_index, fasta, force, str(mm2), logger): fasta
+            executor.submit(build_one_minibwa_index, fasta, force, str(mb), index_threads, logger): fasta
             for fasta in fastas
         }
         for future in as_completed(future_to_fasta):
             fasta = future_to_fasta[future]
-            index = future.result()
-            if index is not None:
-                built.append(index)
+            built.extend(future.result())
             progress.update(task_id, advance=1)
     return built
 
@@ -1162,18 +1167,24 @@ def build_parser() -> argparse.ArgumentParser:
     index_group.add_argument(
         "--skip-index",
         action="store_true",
-        help="Do not build minimap2 .mmi indexes.",
+        help="Do not build minibwa .l2b/.mbw indexes.",
     )
     index_group.add_argument(
-        "--minimap2",
-        default="minimap2",
-        help="minimap2 executable name or path.",
+        "--minibwa",
+        default="minibwa",
+        help="minibwa executable name or path.",
     )
     index_group.add_argument(
         "--index-jobs",
         type=positive_int,
         default=2,
         help="Number of FASTA index-building jobs to run in parallel.",
+    )
+    index_group.add_argument(
+        "--index-threads",
+        type=positive_int,
+        default=1,
+        help="minibwa threads per index-building job. Default: 1.",
     )
 
     performance_group = parser.add_argument_group("Performance")
@@ -1268,6 +1279,7 @@ def print_run_plan(args: argparse.Namespace, console, logger: logging.Logger) ->
         "Batch size": str(args.batch_size),
         "Build indexes": "no" if args.skip_index else "yes",
         "Index jobs": str(args.index_jobs),
+        "Index threads/job": str(args.index_threads),
         "Keep organelles": "yes" if args.keep_organelles else "no",
         "Organelle keywords": ", ".join(args.organelle_keywords),
         "UNITE SH suffix": "no" if args.no_unite_sh_suffix else "yes",
@@ -1314,7 +1326,7 @@ def print_summary(stats_list: list[ProcessStats], index_paths: list[Path], conso
             )
         console.print(table)
         if index_paths:
-            index_table = Table(title="minimap2 indexes")
+            index_table = Table(title="minibwa index components")
             index_table.add_column("Index path", style="green")
             for path in index_paths:
                 index_table.add_row(str(path))
@@ -1400,11 +1412,12 @@ def main(argv: list[str] | None = None) -> int:
 
         built_indexes: list[Path] = []
         if not args.skip_index:
-            built_indexes = build_minimap2_indexes(
+            built_indexes = build_minibwa_indexes(
                 index_fastas,
                 args.force,
                 args.index_jobs,
-                args.minimap2,
+                args.index_threads,
+                args.minibwa,
                 progress,
                 logger,
             )

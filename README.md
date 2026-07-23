@@ -7,6 +7,7 @@
 
 <p align="center">
   <a href="#installation">Installation</a> ·
+  <a href="#end-to-end-checklist-start-here">Checklist</a> ·
   <a href="#reference-database">Reference database</a> ·
   <a href="#input-format">Input format</a> ·
   <a href="#run-the-pipeline">Run</a> ·
@@ -25,7 +26,7 @@ The pipeline:
 
 1. counts clean reads from paired FASTQ files;
 2. extracts candidate marker reads with **BBDuk**;
-3. aligns extracted reads to marker references with **minimap2**;
+3. aligns extracted reads to marker references with **minibwa**;
 4. assigns reads to taxonomy using a combined reference taxonomy table;
 5. reports marker abundance as **RPM** and **RPKM-like length-normalized marker abundance**.
 
@@ -49,6 +50,8 @@ Add eukaryotic SSU explicitly when needed:
 | `18S` | Eukaryotic SSU rRNA | SILVA SSURef NR99 | broad eukaryotic marker signal |
 | `ITS` | Fungal ITS | UNITE public release | fungal community signal |
 
+UNITE reference used by the current builder: [Full UNITE+INSD dataset for Fungi, version 19.02.2025 (DOI 10.15156/BIO/3301227)](https://doi.org/10.15156/BIO/3301227).
+
 ---
 
 ## Repository layout
@@ -60,6 +63,7 @@ metamarker_profile/
 ├── pyproject.toml                    # Python package metadata
 ├── metamarker_profile/
 │   ├── cli.py                        # main pipeline
+│   ├── alignment.py                  # streaming BAM alignment parser
 │   └── __init__.py
 ├── scripts/
 │   ├── build_ref_files.py            # optional reference preparation helper
@@ -76,6 +80,209 @@ metamarker_profile/
 ├── README.md
 └── LICENSE
 ```
+
+---
+
+## End-to-end checklist (start here)
+
+This section is the reproducible path from a fresh clone to a checked abundance table. Run all commands from the repository root unless a command explicitly says otherwise. The detailed sections later in this README explain every parameter and output.
+
+### Step 0 — choose the marker set and output rank
+
+Decide these before building the sample sheet:
+
+| Decision | Recommended starting value | Notes |
+|---|---|---|
+| marker set | `16S,ITS` | add `18S` with `16S,18S,ITS` when broad eukaryotic SSU signal is needed |
+| taxonomy rank | `genus` | more conservative for ecological comparisons; the program default is `species` |
+| output directory | `metamarker_profile_out` | use a new directory for a logically different analysis |
+
+The complete data flow is:
+
+```text
+raw SILVA + UNITE FASTA
+          |
+          v
+scripts/build_ref_files.py
+          |
+          +--> refs/*.shortid.fasta
+          +--> refs/*.l2b + refs/*.mbw
+          +--> refs/ref_taxonomy.tsv
+
+paired clean FASTQ + data_path.tsv
+          |
+          v
+Step 01 reads_count --> Step 02 extract --> Step 03 align --> Step 04 abundance
+          |                   |                  |                 |
+     reads_stat.tsv      marker FASTQ           BAM          RPM/RPKM TSV
+```
+
+### Step 1 — clone, create the environment, and install
+
+```bash
+git clone https://github.com/ypchan/metamarker_profile.git
+cd metamarker_profile
+
+mamba create -n metamarker_profile -c conda-forge -c bioconda \
+  python polars rich rich-argparse seqkit minibwa samtools bbmap
+mamba activate metamarker_profile
+
+python3 -m pip install -e .
+metamarker_profile --help
+```
+
+For the optional lineage OLC assembly, also install `minimap2` and `miniasm`. For downstream R analysis, install R and the packages required by the selected script; see [R analysis templates](#r-analysis-templates).
+
+Confirm that the main executables resolve inside the active environment:
+
+```bash
+command -v metamarker_profile
+command -v bbduk.sh
+command -v minibwa
+command -v samtools
+command -v seqkit
+```
+
+`seqkit` is optional in the main workflow. The other four commands are required for a complete run.
+
+### Step 2 — download and build the references once
+
+Place the two raw downloads under `raw_refs/` using exactly these names:
+
+```text
+raw_refs/
+├── SILVA_138.2_SSURef_NR99_tax_silva.fasta.gz
+└── UNITE_public_19.02.2025.fasta.gz
+```
+
+The [Reference database](#reference-database) section contains the SILVA download command and the UNITE instructions. Once both files are present, build processed FASTA files, the combined taxonomy table, and all minibwa indexes:
+
+```bash
+python3 scripts/build_ref_files.py \
+  --silva raw_refs/SILVA_138.2_SSURef_NR99_tax_silva.fasta.gz \
+  --unite raw_refs/UNITE_public_19.02.2025.fasta.gz \
+  --outdir refs \
+  --threads 8 \
+  --index-jobs 1 \
+  --index-threads 8
+```
+
+The helper converts `U` to `T`, splits SILVA into prokaryotic 16S and eukaryotic 18S references, removes organellar records by default, shortens reference IDs, combines taxonomy, and builds minibwa indexes. `--index-jobs 1` is the memory-safe setting. If a previous build was interrupted, inspect `refs/logs/` and rerun with `--force` only when overwriting those partial outputs is intended.
+
+Check the resulting reference bundle before profiling samples:
+
+```bash
+test -s refs/SILVA_138.2_SSURef_NR99_tax_silva.dna.arc_bac.shortid.fasta
+test -s refs/SILVA_138.2_SSURef_NR99_tax_silva.dna.arc_bac.shortid.fasta.l2b
+test -s refs/SILVA_138.2_SSURef_NR99_tax_silva.dna.arc_bac.shortid.fasta.mbw
+test -s refs/SILVA_138.2_SSURef_NR99_tax_silva.dna.euk.shortid.fasta
+test -s refs/UNITE_public_19.02.2025.shortid.fasta
+test -s refs/ref_taxonomy.tsv
+
+metamarker_profile --check-deps --ref-dir refs --markers 16S,18S,ITS
+```
+
+Each successful `test -s` is silent. A non-zero shell exit status means the named file is missing or empty. The dependency check verifies the external programs and the reference files needed by the selected markers.
+
+### Step 3 — prepare and validate `data_path.tsv`
+
+Create a tab-delimited file, not a comma-delimited CSV. It needs one row per sample and at least `sample_id`, `r1_path`, and `r2_path`. Put analysis metadata in the same table so it is carried into the final long table:
+
+```tsv
+sample_id	year	month	depth	site	site_type	group	r1_path	r2_path
+202311_MF1_00-10	2023	11	00-10	MF1	MF	control	/data/202311_MF1_00-10_R1.fq.gz	/data/202311_MF1_00-10_R2.fq.gz
+202311_MF1_10-20	2023	11	10-20	MF1	MF	control	/data/202311_MF1_10-20_R1.fq.gz	/data/202311_MF1_10-20_R2.fq.gz
+```
+
+Use absolute FASTQ paths when runs may start from different working directories. Sample IDs must be non-empty, unique, and must not contain `/`; simple letters, numbers, dots, underscores, and hyphens are safest.
+
+Quick checks:
+
+```bash
+head -n 3 data_path.tsv
+
+# This must print nothing; any output is a duplicated sample_id.
+cut -f1 data_path.tsv | tail -n +2 | sort | uniq -d
+
+# Optional FASTQ structure/count check; repeat for additional samples as needed.
+seqkit stats -T \
+  /data/202311_MF1_00-10_R1.fq.gz \
+  /data/202311_MF1_00-10_R2.fq.gz
+```
+
+The pipeline matches manifest columns by name, not by position. Its dry run checks that every listed FASTQ exists and is non-empty; Step 01 then validates/counts FASTQ records.
+
+### Step 4 — preflight with a dry run
+
+Use the same marker, reference, output, and resource options planned for the real run:
+
+```bash
+metamarker_profile \
+  --input data_path.tsv \
+  --outdir metamarker_profile_out \
+  --ref-dir refs \
+  --markers 16S,18S,ITS \
+  --rank genus \
+  --jobs 4 \
+  --threads-per-sample 10 \
+  --dry-run
+```
+
+The dry run checks input FASTQ paths, dependencies, and the selected reference FASTA/index/taxonomy files. It also writes `sample_manifest.tsv`, `run_config.tsv`, and a log under the output directory, but it does not execute Steps 01–04. Review the resolved paths:
+
+```bash
+cat metamarker_profile_out/run_config.tsv
+head -n 3 metamarker_profile_out/sample_manifest.tsv
+```
+
+### Step 5 — run Steps 01–04
+
+Remove only `--dry-run` from the checked command:
+
+```bash
+metamarker_profile \
+  --input data_path.tsv \
+  --outdir metamarker_profile_out \
+  --ref-dir refs \
+  --markers 16S,18S,ITS \
+  --rank genus \
+  --jobs 4 \
+  --threads-per-sample 10
+```
+
+The steps run in dependency order:
+
+| Step | Reads | Requires | Main output |
+|---|---|---|---|
+| 01 `reads_count` | original R1/R2 | FASTQ files; optional `seqkit` | `reads_stat.tsv` |
+| 02 `extract` | original R1/R2 | marker reference FASTA + BBDuk | `02_marker_reads/` |
+| 03 `align` | Step 02 marker FASTQ | minibwa indexes + samtools | `03_align/<marker>/*.bam` |
+| 04 `abundance` | Step 03 BAM | `reads_stat.tsv` + `ref_taxonomy.tsv` | `all.marker_rpm.<rank>.long.tsv` and QC tables |
+
+For a long server run, preserve all task logs with `--keep-task-logs`. Otherwise successful task logs are removed and failed task logs remain under `.tmp/task_logs/`.
+
+### Step 6 — verify completion before downstream analysis
+
+```bash
+test -s metamarker_profile_out/reads_stat.tsv
+test -s metamarker_profile_out/all.marker_rpm.genus.long.tsv
+test -s metamarker_profile_out/all.marker_rpm.genus.assignment_stats.tsv
+test -s metamarker_profile_out/all.marker_rpm.assignment_qc.tsv
+
+wc -l metamarker_profile_out/reads_stat.tsv
+wc -l metamarker_profile_out/all.marker_rpm.genus.long.tsv
+head -n 3 metamarker_profile_out/all.marker_rpm.assignment_qc.tsv
+
+find metamarker_profile_out/03_align -name '*.bam' -type f -exec samtools quickcheck -v {} +
+```
+
+`samtools quickcheck -v` prints nothing when all BAM files pass its basic integrity check. Also inspect `reads_stat.tsv` for unexpectedly low read totals and `all.marker_rpm.assignment_qc.tsv` for unexpectedly low alignment/assignment rates or high mate discordance before interpreting biology.
+
+### Step 7 — choose the downstream branch
+
+- For diversity, differential abundance, biomarkers, networks, environmental associations, temporal/spatial analysis, or functional profiles, continue with [R analysis templates](#r-analysis-templates).
+- To recover reads for a particular lineage and optionally assemble them, continue with [Extract Reads For Lineage Validation](#extract-reads-for-lineage-validation).
+- To rerun only part of the main workflow, use the dependency table in [Run only selected steps](#run-only-selected-steps) and the restart guide below it.
 
 ---
 
@@ -128,7 +335,7 @@ which metamarker_profile
 metamarker_profile --help
 ```
 
-The Python package install covers Python dependencies. External tools such as `bbduk.sh`, `minimap2`, and optionally `seqkit` still need to be available in `PATH`.
+The Python package install covers Python dependencies. External tools `bbduk.sh`, `minibwa`, and `samtools`, plus optional `seqkit`, still need to be available in `PATH`.
 
 ### 4. Syntax check
 
@@ -167,6 +374,8 @@ git pull --ff-only
 python3 -m compileall metamarker_profile
 ```
 
+Runs created by the former minimap2-based Step 03, or by the earlier minibwa/PAF implementation, lack the current `aligner=minibwa` plus `format=bam` checkpoint. When a resumed run includes Step 03, the pipeline automatically regenerates those alignments as BAM before abundance calculation. An abundance-only run requires existing BAM files; include `align` in `--steps` when migrating an older output directory. Use `--force` when you also want to regenerate the other completed steps.
+
 ---
 
 ## Dependencies
@@ -175,11 +384,12 @@ python3 -m compileall metamarker_profile
 
 | Tool | Used in | Purpose |
 |---|---:|---|
-| `python3` | all steps | workflow driver, scheduling, PAF parsing, table generation |
-| `polars` | Step 04 | high-throughput PAF parsing and abundance aggregation |
+| `python3` | all steps | workflow driver, scheduling, streaming BAM parsing, table generation |
+| `polars` | Step 04 | best-hit abundance aggregation |
 | `rich`, `rich-argparse` | CLI | help text, progress display, structured logging |
 | `bbduk.sh` | Step 02 | marker candidate-read extraction |
-| `minimap2` | Step 03 | alignment to marker reference indexes |
+| [`minibwa`](https://github.com/lh3/minibwa) | Step 03 | short-read alignment to marker reference indexes |
+| [`samtools`](https://www.htslib.org/doc/samtools-view.html) | Steps 03–04 | stream SAM into compressed BAM and decode BAM records |
 
 `seqkit` is optional. With `--read-count-method auto`, the pipeline uses `seqkit` when available and falls back to native Python FASTQ counting if `seqkit` is unavailable or does not return complete counts for both mates.
 
@@ -187,8 +397,8 @@ python3 -m compileall metamarker_profile
 
 | Tool | Purpose |
 |---|---|
+| `minimap2` | all-vs-all overlap discovery and read-to-contig validation in the optional lineage assembly workflow |
 | `miniasm` | assemble lineage-extracted `merged_segments.fq.gz` from minimap2 all-vs-all overlaps |
-| `samtools` | create/index BAM files and calculate coverage for Geneious inspection |
 | `Rscript` | syntax checks for R analysis templates |
 | `mamba` / `conda` | environment management |
 | `aria2c` | faster reference download |
@@ -197,7 +407,7 @@ python3 -m compileall metamarker_profile
 
 ```bash
 mamba create -n metamarker_profile -c conda-forge -c bioconda \
-  python polars rich rich-argparse seqkit minimap2 miniasm samtools bbmap \
+  python polars rich rich-argparse seqkit minibwa minimap2 miniasm samtools bbmap \
   r-base r-ggplot2 r-vegan r-igraph
 
 mamba activate metamarker_profile
@@ -207,7 +417,7 @@ mamba activate metamarker_profile
 
 ## Reference database
 
-`metamarker_profile` expects a compact reference directory containing processed FASTA files, minimap2 indexes, and a combined taxonomy table.
+`metamarker_profile` expects a compact reference directory containing processed FASTA files, minibwa indexes, and a combined taxonomy table.
 
 Default reference directory:
 
@@ -239,19 +449,23 @@ printf '%s\n' /path/to/refs > ~/.config/metamarker_profile/ref_dir
 ```text
 refs/
 ├── SILVA_138.2_SSURef_NR99_tax_silva.dna.arc_bac.shortid.fasta
-├── SILVA_138.2_SSURef_NR99_tax_silva.dna.arc_bac.shortid.fasta.mmi
+├── SILVA_138.2_SSURef_NR99_tax_silva.dna.arc_bac.shortid.fasta.l2b
+├── SILVA_138.2_SSURef_NR99_tax_silva.dna.arc_bac.shortid.fasta.mbw
 ├── SILVA_138.2_SSURef_NR99_tax_silva.dna.euk.shortid.fasta
-├── SILVA_138.2_SSURef_NR99_tax_silva.dna.euk.shortid.fasta.mmi
+├── SILVA_138.2_SSURef_NR99_tax_silva.dna.euk.shortid.fasta.l2b
+├── SILVA_138.2_SSURef_NR99_tax_silva.dna.euk.shortid.fasta.mbw
 ├── UNITE_public_19.02.2025.shortid.fasta
-├── UNITE_public_19.02.2025.shortid.fasta.mmi
+├── UNITE_public_19.02.2025.shortid.fasta.l2b
+├── UNITE_public_19.02.2025.shortid.fasta.mbw
 └── ref_taxonomy.tsv
 ```
 
 ### Download raw SILVA SSURef NR99
 
+Run this from the cloned repository root:
+
 ```bash
 mkdir -p raw_refs
-cd raw_refs
 
 aria2c \
   -c \
@@ -259,47 +473,128 @@ aria2c \
   -s 16 \
   -k 1M \
   --file-allocation=none \
+  -d raw_refs \
   -o SILVA_138.2_SSURef_NR99_tax_silva.fasta.gz \
   "https://www.arb-silva.de/fileadmin/silva_databases/current/Exports/SILVA_138.2_SSURef_NR99_tax_silva.fasta.gz"
 
-gzip -t SILVA_138.2_SSURef_NR99_tax_silva.fasta.gz
+aria2c \
+  -c \
+  -d raw_refs \
+  -o SILVA_138.2_SSURef_NR99_tax_silva.fasta.gz.md5 \
+  "https://www.arb-silva.de/fileadmin/silva_databases/current/Exports/SILVA_138.2_SSURef_NR99_tax_silva.fasta.gz.md5"
+
+gzip -t raw_refs/SILVA_138.2_SSURef_NR99_tax_silva.fasta.gz
+(cd raw_refs && md5sum -c SILVA_138.2_SSURef_NR99_tax_silva.fasta.gz.md5)
 ```
 
-If the SILVA FASTA contains RNA bases, convert `U/u` to `T/t` safely without overwriting the input in-place:
+`scripts/build_ref_files.py` converts `U/u` to `T/t` while processing, so a separate conversion is not required. If a standalone DNA copy is wanted for another workflow, create it safely without overwriting the download:
 
 ```bash
-zcat SILVA_138.2_SSURef_NR99_tax_silva.fasta.gz \
+zcat raw_refs/SILVA_138.2_SSURef_NR99_tax_silva.fasta.gz \
   | awk '
       /^>/ { print; next }
       { gsub(/U/, "T"); gsub(/u/, "t"); print }
     ' \
-  | gzip -c > SILVA_138.2_SSURef_NR99_tax_silva.dna.fasta.gz
+  | gzip -c > raw_refs/SILVA_138.2_SSURef_NR99_tax_silva.dna.fasta.gz
+
+gzip -t raw_refs/SILVA_138.2_SSURef_NR99_tax_silva.dna.fasta.gz
 ```
 
 ### Download raw UNITE ITS
 
-Download the public FASTA gzip release from the UNITE repository page and save it as:
+Open the official [UNITE Resources page](https://unite.ut.ee/repository.php), find **Full "UNITE+INSD" dataset**, and select the **Fungi** release dated 19.02.2025 (DOI `10.15156/BIO/3301227`). Extract the downloaded archive if necessary, keep its FASTA file, gzip it if necessary, and save it as:
 
 ```text
-UNITE_public_19.02.2025.fasta.gz
+raw_refs/UNITE_public_19.02.2025.fasta.gz
 ```
 
-### Build minimap2 indexes
+For an uncompressed downloaded FASTA, compress and rename it without deleting the source first:
 
-If the `.mmi` index files are not already present, create them from the processed FASTA files:
+```bash
+gzip -c /path/to/downloaded_UNITE.fasta \
+  > raw_refs/UNITE_public_19.02.2025.fasta.gz
+```
+
+The current `build_ref_files.py` implementation assigns `euk_group=Fungi` to every UNITE record. Do not substitute the all-eukaryotes release (`10.15156/BIO/3301228`) unless the builder and downstream grouping logic are updated accordingly; otherwise non-fungal records would be mislabeled as fungi.
+
+The local name also matters because the default main-pipeline reference path is derived from `UNITE_public_19.02.2025`. If a different fungal UNITE release is used, either rename the processed bundle consistently or pass `--ref-its`, `--index-its`, and `--taxonomy` explicitly to the main command. Always record the actual release in the analysis methods.
+
+Verify both downloads before starting the long reference build:
+
+```bash
+gzip -t raw_refs/SILVA_138.2_SSURef_NR99_tax_silva.fasta.gz
+gzip -t raw_refs/UNITE_public_19.02.2025.fasta.gz
+```
+
+### Build the complete processed reference bundle (recommended)
+
+From the repository root, run:
+
+```bash
+python3 scripts/build_ref_files.py \
+  --silva raw_refs/SILVA_138.2_SSURef_NR99_tax_silva.fasta.gz \
+  --unite raw_refs/UNITE_public_19.02.2025.fasta.gz \
+  --outdir refs \
+  --threads 8 \
+  --index-jobs 1 \
+  --index-threads 8
+```
+
+This single command performs all reference preparation steps:
+
+1. reads plain or gzip-compressed SILVA and UNITE FASTA;
+2. normalizes sequences to uppercase DNA;
+3. removes SILVA mitochondria/chloroplast/plastid lineages by default;
+4. splits SILVA records into arc/bac 16S and eukaryotic 18S FASTA;
+5. writes an ITS FASTA from UNITE;
+6. replaces long FASTA headers with unique short reference IDs;
+7. writes per-database taxonomy tables and `refs/ref_taxonomy.tsv`;
+8. builds `.l2b` and `.mbw` minibwa index components for every processed FASTA.
+
+Reference processing logs are written under `refs/logs/`. Existing outputs are never overwritten unless `--force` is passed. Useful variations are:
+
+```bash
+# Build FASTA and taxonomy only; add indexes later.
+python3 scripts/build_ref_files.py \
+  --silva raw_refs/SILVA_138.2_SSURef_NR99_tax_silva.fasta.gz \
+  --unite raw_refs/UNITE_public_19.02.2025.fasta.gz \
+  --outdir refs \
+  --skip-index
+
+# Show exact progress totals at the cost of one extra FASTA pass.
+python3 scripts/build_ref_files.py \
+  --silva raw_refs/SILVA_138.2_SSURef_NR99_tax_silva.fasta.gz \
+  --unite raw_refs/UNITE_public_19.02.2025.fasta.gz \
+  --outdir refs \
+  --count-records \
+  --index-jobs 1 \
+  --index-threads 8
+```
+
+Do not run the second example over the first output directory unless `--force` is intentionally added; choose one build command.
+
+After the build, check marker counts in the taxonomy table:
+
+```bash
+head -n 2 refs/ref_taxonomy.tsv
+cut -f2 refs/ref_taxonomy.tsv | tail -n +2 | sort | uniq -c
+```
+
+The count summary should contain the markers supplied by the raw inputs: SILVA normally contributes `16S` and `18S`, and UNITE contributes `ITS`.
+
+### Build minibwa indexes manually
+
+The helper above already builds indexes by default. Use the manual commands below only when the processed `.shortid.fasta` files exist but their index files do not. Minibwa uses an index prefix backed by two files, `<prefix>.l2b` and `<prefix>.mbw`; the default prefix is the processed FASTA path itself.
 
 ```bash
 REF_DIR="refs"
 
-minimap2 -d "$REF_DIR/SILVA_138.2_SSURef_NR99_tax_silva.dna.arc_bac.shortid.fasta.mmi" \
-  "$REF_DIR/SILVA_138.2_SSURef_NR99_tax_silva.dna.arc_bac.shortid.fasta"
-
-minimap2 -d "$REF_DIR/SILVA_138.2_SSURef_NR99_tax_silva.dna.euk.shortid.fasta.mmi" \
-  "$REF_DIR/SILVA_138.2_SSURef_NR99_tax_silva.dna.euk.shortid.fasta"
-
-minimap2 -d "$REF_DIR/UNITE_public_19.02.2025.shortid.fasta.mmi" \
-  "$REF_DIR/UNITE_public_19.02.2025.shortid.fasta"
+minibwa index -t 8 "$REF_DIR/SILVA_138.2_SSURef_NR99_tax_silva.dna.arc_bac.shortid.fasta"
+minibwa index -t 8 "$REF_DIR/SILVA_138.2_SSURef_NR99_tax_silva.dna.euk.shortid.fasta"
+minibwa index -t 8 "$REF_DIR/UNITE_public_19.02.2025.shortid.fasta"
 ```
+
+Use `--index-jobs` for concurrent FASTA indexes, `--index-threads` for minibwa threads per index, or `--skip-index` to create only FASTA/taxonomy files. Index construction can use substantial memory, so keep `--index-jobs 1` when memory is limited.
 
 ### Combined taxonomy format
 
@@ -315,10 +610,10 @@ Reference parsing rules:
 
 - SILVA `Bacteria` and `Archaea` records are treated as `16S`.
 - SILVA `Eukaryota` records are treated as `18S`.
-- UNITE records are treated as `ITS`.
+- UNITE records are treated as `ITS` and are assigned `euk_group=Fungi` by the current builder.
 - `euk_group` is metadata, not an eighth taxonomy rank. Use it to separate fungal eukaryotes from other eukaryotic groups. Recommended values include `Fungi`, `Metazoa`, `Viridiplantae`, `Alveolata`, `Stramenopiles`, `Rhizaria`, and `Amoebozoa`; use `NA` for non-eukaryotic records.
 - Taxonomy files without `euk_group` are rejected. Rebuild refs with `scripts/build_ref_files.py` so every record has an explicit `euk_group`.
-- SILVA records with exact lineage item `Mitochondria` or `Chloroplast` are removed by default.
+- SILVA records containing the configured organelle keywords are removed by default (`Mitochondria`, `Chloroplast`, and `Plastid`).
 
 ---
 
@@ -405,9 +700,36 @@ metamarker_profile --input data_path.tsv --outdir metamarker_profile_out --steps
 # extract + align only
 metamarker_profile --input data_path.tsv --outdir metamarker_profile_out --steps extract,align
 
-# recompute abundance from existing PAF files
+# recompute abundance from existing BAM files
 metamarker_profile --input data_path.tsv --outdir metamarker_profile_out --steps abundance --rank genus
 ```
+
+Selected steps do not automatically create missing upstream files. Use this prerequisite table before starting in the middle:
+
+| Requested step | Files that must already exist when upstream steps are omitted |
+|---|---|
+| `reads_count` | original R1/R2 FASTQ only |
+| `extract` | original R1/R2 FASTQ and selected reference FASTA |
+| `align` | `02_marker_reads/<marker>/<sample>.<marker>.R1.fq.gz` and `.R2.fq.gz`, plus the selected minibwa index |
+| `abundance` | `reads_stat.tsv`, every selected `03_align/<marker>/<sample>.<marker>.bam`, and `ref_taxonomy.tsv` |
+
+Always repeat `--input`, `--outdir`, `--ref-dir`, and `--markers` when splitting a run into multiple commands. Repeat any non-default thresholds as well. The program writes the current invocation to `run_config.tsv`; it does not automatically reuse every option from an older invocation.
+
+### Resume and rerun guide
+
+Resume is enabled by default. Reissuing the same complete command skips completed outputs/checkpoints and continues unfinished work. Use `--force` when parameters changed and affected outputs must be regenerated.
+
+| Situation | Recommended action |
+|---|---|
+| run stopped unexpectedly | rerun the identical command; do not add `--force` initially |
+| FASTQ paths or read files changed | rerun `--steps reads_count,extract,align,abundance --force` |
+| BBDuk extraction settings changed | rerun `--steps extract,align,abundance --force` |
+| minibwa settings or indexes changed | rerun `--steps align,abundance --force` |
+| identity, alignment-length, qcov, MAPQ, or rank changed | rerun `--steps abundance --force` using existing `reads_stat.tsv` and BAM files |
+| only add the 18S marker to a completed 16S/ITS run | first run `--markers 16S,18S,ITS --steps extract,align` without `--force` so existing marker tasks resume; then run `--markers 16S,18S,ITS --steps abundance --force` |
+| old output contains minimap2/PAF alignments | include `align` to create current BAM outputs; abundance-only cannot consume old PAF files |
+
+`--force` applies to all steps selected in that invocation. Before using it on a large run, confirm the step list so expensive unaffected stages are not repeated. `--no-resume` ignores checkpoints/output checks for the selected steps; for intentional parameter changes, `--force` communicates the overwrite intent more clearly.
 
 ---
 
@@ -447,7 +769,7 @@ If R1/R2 read counts differ, `read_count_delta` records the difference. Downstre
 
 ### Step 02 — extract marker candidate reads
 
-Uses `BBDuk` to extract marker-matching R1 and R2 reads independently. This allows input files with different read counts; downstream PAF parsing restores mate relationships by read ID.
+Uses `BBDuk` to extract marker-matching R1 and R2 reads independently. This allows input files with different read counts; downstream BAM parsing restores mate relationships by read ID.
 
 | Option | 16S default | 18S default | ITS default | Meaning |
 |---|---:|---:|---:|---|
@@ -474,29 +796,33 @@ Output:
 
 ### Step 03 — align marker reads
 
-Uses one `minimap2` process per sample-marker task to align extracted R1/R2 reads together and writes a mate-labeled PAF file. Query IDs are normalized internally to `/1` and `/2` mate suffixes so the Polars parser can pair mates by read ID and arbitrate mates from one PAF.
-
-PAF is used because this workflow quantifies marker-read support and taxonomic assignment, not insert-size or genome-coordinate paired-end evidence.
+Uses one `minibwa` process per sample-marker task and pipes its SAM output directly into `samtools view -b`, producing a compressed BAM without writing an intermediate SAM file. The independently extracted R1 and R2 reads are normalized to `/1` and `/2`, concatenated into one stdin stream, and mapped as independent reads.
 
 R1 and R2 are handled as follows:
 
 ```text
 raw R1 --BBDuk independently--> marker R1 --label query /1--\
-                                                               > minimap2 -x sr
-raw R2 --BBDuk independently--> marker R2 --label query /2--/
-                                                      | adjacent matching IDs: paired-end mapping
-                                                      | otherwise: single-end mapping
-                                                      v
-                                                per-read PAF records
-                                                      |
-                                    best hit per mate, regrouped by read ID
-                                                      |
-                                           R1/R2 pair arbitration
+                                                               +--> one FASTQ stdin stream
+raw R2 --BBDuk independently--> marker R2 --label query /2--/             |
+                                                                            v
+                                         minibwa map -u -P -x sr -N 10 --outn=10 INDEX -
+                                                                            |
+                                                                     SAM stream
+                                                                            |
+                                                   samtools view -b -o SAMPLE.MARKER.bam -
+                                                                            |
+                                                              compressed BAM records
+                                                                            |
+                                            stream best hit per mate; regroup by read ID
+                                                                            |
+                                                                 R1/R2 pair arbitration
 ```
 
-Minimap2 receives R1 and R2 as two query files under the `sr` preset. Adjacent reads with matching normalized IDs can therefore be mapped as a paired-end fragment, while independently extracted reads without an adjacent matching mate can still be mapped as single-end reads. PAF contains one record per read alignment and no SAM-style mate fields, so the abundance step does not use insert size or mate-coordinate evidence; it regroups records by normalized read ID and performs its own R1/R2 arbitration. The workflow does not align the 5' and 3' portions of a read separately.
+The `-P` option disables pairing and mate rescue, which is necessary because BBDuk extracts each mate independently and the two candidate files can differ in length and order. The abundance step therefore does not use insert size or mate-coordinate evidence. `-N` controls how many secondary alignments minibwa retains internally, while `--outn` emits those retained secondary hits for taxonomy assignment. `-u` suppresses unmapped records. The workflow does not align the 5' and 3' portions of a read separately.
 
-Minimap2 performs a local alignment of each complete read. Unaligned sequence may remain at either end:
+The BAM is intentionally not coordinate-sorted or indexed: Step 04 only needs one sequential scan. This avoids the additional memory, temporary disk, and CPU cost of sorting. BAM compression reduces alignment-file disk usage, while the streaming parser is what reduces peak parsing memory: it retains only the current best alignment for each read mate instead of loading every secondary alignment into Polars.
+
+Minibwa performs a local alignment of each complete read. Unaligned sequence may remain at either end:
 
 ```text
 query: 5' [unaligned end] [------ aligned block ------] [unaligned end] 3'
@@ -504,28 +830,28 @@ query: 5' [unaligned end] [------ aligned block ------] [unaligned end] 3'
           <------------- query_len; qcov uses aligned query span ------------->
 ```
 
-The abundance step calculates `qcov = (query_end - query_start) / query_len`; the default `qcov >= 0.60` permits up to 40% of the query to fall outside the aligned span, provided the alignment also passes the minimum identity and 80 bp alignment-length thresholds. Identity is calculated only from the aligned block as `matches / aln_len`.
+The abundance step reconstructs the same metrics from the BAM CIGAR and `NM` edit-distance tag. Query coverage is the query-consuming aligned CIGAR span (`M/I/=/X`) divided by the complete query length, including clipped bases. Alignment length uses `M/I/D/N/=/X`, matching bases are `aln_len - NM`, and identity is `matches / aln_len`. The default `qcov >= 0.60` permits up to 40% of the query to fall outside the aligned span, provided the alignment also passes the minimum identity and 80 bp alignment-length thresholds.
 
-There is no explicit requirement that an alignment touch either end of the query or reference. The parser does not use PAF target start/end coordinates and applies no target-coverage threshold, so a qualifying local hit at a reference end is retained like any other hit.
+There is no explicit requirement that an alignment touch either end of the query or reference. The parser applies no target-coverage threshold, so a qualifying local hit at a reference end is retained like any other hit.
 
 | Option | Default | Meaning |
 |---|---:|---|
-| `--minimap2-preset` | `sr` | minimap2 preset for short reads |
-| `--minimap2-N` | `10` | retain up to N secondary alignments |
-| `--minimap2-threads` | `auto` | minimap2 threads per sample |
-| `--minimap2-max-threads` | `12` | cap for minimap2 threads |
+| `--minibwa-preset` | `sr` | minibwa preset: `sr`, `lr`, or `adap` |
+| `--minibwa-N` | `10` | retain and output up to N secondary alignments |
+| `--minibwa-threads` | `auto` | minibwa threads per sample |
+| `--minibwa-max-threads` | `12` | cap for minibwa threads |
 
 Output:
 
 ```text
 03_align/
-├── 16S/<sample>.16S.pe.paf
-└── ITS/<sample>.ITS.pe.paf
+├── 16S/<sample>.16S.bam
+└── ITS/<sample>.ITS.bam
 ```
 
 ### Step 04 — assign taxonomy and calculate abundance
 
-Parses paired PAF files, filters alignments, assigns each read pair to the single best PAF hit, and writes long/stat tables.
+Streams BAM records through `samtools view -h`, filters alignments, retains one best hit per read mate, assigns each read pair to a single winning hit, and writes long/stat tables. Only the per-mate best hits are converted to Polars tables for abundance aggregation.
 
 | Option | 16S default | 18S default | ITS default | Meaning |
 |---|---:|---:|---:|---|
@@ -581,8 +907,8 @@ Use `scripts/extract_lineage_reads_assemble.py` to recover marker reads assigned
 
 | Mode | Required argument | What it does |
 |---|---|---|
-| lineage extraction | `--lineage STR` | reads a completed pipeline output, reproduces PAF filtering and pair assignment, extracts matching reads, then optionally assembles them |
-| assembly only | `--segments-fastq FILE` | skips the manifest, taxonomy, PAF, and marker-FASTQ stages and assembles the supplied FASTQ |
+| lineage extraction | `--lineage STR` | reads a completed pipeline output, reproduces BAM filtering and pair assignment, extracts matching reads, then optionally assembles them |
+| assembly only | `--segments-fastq FILE` | skips the manifest, taxonomy, BAM, and marker-FASTQ stages and assembles the supplied FASTQ |
 
 Lineage extraction follows this flow:
 
@@ -590,7 +916,7 @@ Lineage extraction follows this flow:
 sample_manifest.tsv + run_config.tsv + taxonomy TSV
                          |
                          v
-03_align/<marker>/<sample>.<marker>.pe.paf
+03_align/<marker>/<sample>.<marker>.bam
                          |
               apply saved alignment thresholds
                          |
@@ -623,19 +949,19 @@ OUTDIR/
 ├── run_config.tsv
 ├── 02_marker_reads/<MARKER>/<SAMPLE>.<MARKER>.R1.fq.gz
 ├── 02_marker_reads/<MARKER>/<SAMPLE>.<MARKER>.R2.fq.gz
-└── 03_align/<MARKER>/<SAMPLE>.<MARKER>.pe.paf
+└── 03_align/<MARKER>/<SAMPLE>.<MARKER>.bam
 ```
 
-The taxonomy path is taken from `run_config.tsv` unless `--taxonomy FILE` overrides it. The taxonomy TSV must contain `ref_id`, `marker`, `euk_group`, and all seven rank columns from `domain` through `species`; `euk_group` must not be empty. The manifest must contain `sample_id`. PAF query IDs must end in `/1` or `/2`, because the suffix is used to identify the mate and is stripped to recover the pair ID.
+The taxonomy path is taken from `run_config.tsv` unless `--taxonomy FILE` overrides it. The taxonomy TSV must contain `ref_id`, `marker`, `euk_group`, and all seven rank columns from `domain` through `species`; `euk_group` must not be empty. The manifest must contain `sample_id`. Mate identity is recovered from the BAM first/second-mate flags when present, otherwise from the `/1` or `/2` query-name suffix written by the main pipeline; the suffix is stripped to recover the pair ID.
 
 Assembly-only mode expects a standard four-line FASTQ, normally the gzip-compressed `merged_segments.fq.gz` written by this script. `minimap2` and `miniasm` must be in `PATH` when `--assembler miniasm` is selected. They are not required with `--assembler none`.
 
 ### Selection details
 
-For each selected sample-marker PAF, the script:
+For each selected sample-marker BAM, the script:
 
-1. Discards malformed records, targets absent from the taxonomy table, and targets belonging to a different marker.
-2. Calculates `identity = matches / aln_len` and `qcov = (query_end - query_start) / query_len`.
+1. Skips unmapped records, targets absent from the taxonomy table, and targets belonging to a different marker; structurally invalid BAM/SAM data is reported as an error.
+2. Reconstructs `identity`, alignment length, and query coverage from CIGAR plus the `NM` tag, using the same formulas as Step 04.
 3. Applies `min_identity`, `min_aln_len`, `min_qcov`, and `min_mapq` from `OUTDIR/run_config.tsv`. Missing settings fall back to the main workflow defaults: identity `0.97/0.97/0.95`, alignment length `80/80/80`, qcov `0.60/0.60/0.60` for 16S/18S/ITS, and MAPQ `0`.
 4. Keeps one best hit for each pair ID and mate, ordered by identity, aligned length, matching bases, MAPQ, qcov, target length, and finally lexical target ID.
 5. Applies the requested lineage selection mode.
@@ -666,9 +992,9 @@ Selected records are recovered by normalized read ID from the Step 02 marker FAS
 @<sample_id>|<marker>|<mate>|<pair_id>
 ```
 
-`reads.R1.fq.gz` and `reads.R2.fq.gz` preserve the original read sequence and quality orientation. By default, reads whose best PAF hit is on the minus strand are reverse-complemented in `merged_segments.fq.gz` and `merged_segments.fa`; their quality strings are reversed as well. This puts the pooled assembly reads in the reference-hit orientation. Use `--no-orient` to keep their original orientation in the merged files.
+`reads.R1.fq.gz` and `reads.R2.fq.gz` preserve the original read sequence and quality orientation. By default, reads whose best BAM alignment is on the minus strand are reverse-complemented in `merged_segments.fq.gz` and `merged_segments.fa`; their quality strings are reversed as well. This puts the pooled assembly reads in the reference-hit orientation. Use `--no-orient` to keep their original orientation in the merged files.
 
-If a selected PAF read cannot be found in the marker FASTQ, the script emits a warning and continues. If no reads match the requested lineage, it exits successfully after writing header-only tables and empty FASTQ/FASTA outputs; assembly is skipped.
+If a selected BAM read cannot be found in the marker FASTQ, the script emits a warning and continues. If no reads match the requested lineage, it exits successfully after writing header-only tables and empty FASTQ/FASTA outputs; assembly is skipped.
 
 ### Assembly details
 
@@ -729,9 +1055,9 @@ Assembly:
 
 | Option | Default | Description |
 |---|---:|---|
-| `--no-orient` | off | do not orient merged reads by their best PAF strand; lineage mode only |
+| `--no-orient` | off | do not orient merged reads by their best BAM alignment strand; lineage mode only |
 | `--assembler NAME` | `miniasm` | `miniasm` to assemble or `none` to stop after extraction |
-| `--assembly-threads INT` | `4` | minimap2 overlap-search threads; does not control PAF parsing |
+| `--assembly-threads INT` | `4` | minimap2 overlap-search threads; does not control BAM parsing |
 | `--overlap-preset STR` | `ava-ont` | minimap2 all-vs-all preset |
 | `--minimap2-opts STR` | empty | extra minimap2 overlap options, quoted as one string |
 | `--miniasm-opts STR` | empty | extra miniasm options, quoted as one string |
@@ -741,7 +1067,7 @@ Runtime, resume, and help:
 
 | Option | Default | Description |
 |---|---:|---|
-| `--jobs INT` | `4` | parallel sample-marker PAF parsing workers; FASTQ extraction is not parallelized by this setting |
+| `--jobs INT` | `4` | parallel sample-marker BAM parsing workers; FASTQ extraction is not parallelized by this setting |
 | `--force` | off | recompute completed stages and overwrite their outputs |
 | `--no-resume` | off | disable checkpoint-based stage skipping for this run |
 | `--quiet` | off | suppress the run-plan panel and progress bars |
@@ -1005,8 +1331,8 @@ Miniasm is explicitly an OLC-based de novo assembler that consumes all-vs-all ma
 | `--seqkit-max-threads INT` | `4` | cap for seqkit threads |
 | `--bbduk-threads INT\|auto` | `auto` | BBDuk threads per sample |
 | `--bbduk-max-threads INT` | `12` | cap for BBDuk threads |
-| `--minimap2-threads INT\|auto` | `auto` | minimap2 threads per sample |
-| `--minimap2-max-threads INT` | `12` | cap for minimap2 threads |
+| `--minibwa-threads INT\|auto` | `auto` | minibwa threads per sample |
+| `--minibwa-max-threads INT` | `12` | cap for minibwa threads |
 | `--bbmap-mem STR` | `64G` | BBDuk Java heap |
 
 Thread scheduling:
@@ -1030,7 +1356,7 @@ metamarker_profile \
   --bbmap-mem 80G
 ```
 
-With this example, seqkit uses up to 4 threads, while BBDuk/minimap2 use up to 10 threads. If `--threads-per-sample 24` is used, BBDuk/minimap2 are capped at 12; increase `--jobs` explicitly to run more workflow tasks at the same time.
+With this example, seqkit uses up to 4 threads, while BBDuk/minibwa use up to 10 threads. If `--threads-per-sample 24` is used, BBDuk/minibwa are capped at 12; increase `--jobs` explicitly to run more workflow tasks at the same time.
 
 ### Resume, overwrite, and logs
 
@@ -1070,9 +1396,9 @@ metamarker_profile_out/
 │   ├── stats/
 │   └── tmp/
 ├── 03_align/
-│   ├── 16S/
-│   ├── 18S/
-│   ├── ITS/
+│   ├── 16S/<sample>.16S.bam
+│   ├── 18S/<sample>.18S.bam
+│   ├── ITS/<sample>.ITS.bam
 │   └── tmp/
 ├── .checkpoints/
 └── .tmp/
@@ -1150,14 +1476,24 @@ metamarker_profile \
 
 ## R analysis templates
 
-The R scripts in `scripts/` are analysis templates. They are intended for RStudio or interactive R use, not as strict command-line tools.
+The R scripts in `scripts/` are analysis templates. They are intended for RStudio or configured batch use, not as strict command-line tools with stable CLI flags.
 
 General workflow:
 
-1. open one template in RStudio;
-2. edit the `MC_CONFIG <- list(...)` block near the top;
-3. run the script;
-4. collect outputs under the configured `outdir`.
+1. finish the main pipeline and inspect `reads_stat.tsv` plus `all.marker_rpm.assignment_qc.tsv`;
+2. choose one taxonomic rank and abundance column (`marker_rpm` is the usual starting point);
+3. decide whether the selected script needs the pipeline long table directly or a sample-by-feature matrix;
+4. prepare a separate metadata table when the analysis needs groups, environmental variables, sites, or time;
+5. open the selected script and edit its configuration block near the top;
+6. run the script and inspect both statistical tables and figures.
+
+Scripts that source `analysis_common.R` use an `MC_CONFIG <- list(...)` block. The older project-specific scripts use variables such as `input_file`, `abund_file`, `env_file`, or `outdir` instead. Edit the appropriate block before running:
+
+```bash
+Rscript scripts/taxa_time_rank_spacetime.R
+```
+
+When using RStudio, open the script from the repository and click **Source** after editing the same block. Relative input paths are resolved from the R working directory, so absolute paths or paths relative to the repository root are least surprising.
 
 ### Shared conventions
 
@@ -1172,17 +1508,112 @@ OUTDIR/
 
 Figures use a shared clean theme and restrained palette from `scripts/analysis_common.R`, with PDF and 320-dpi PNG output by default.
 
-### Template summary
+### R dependencies
 
-| Category | Template | Main outputs | Default approach |
+Parse every script before a long run to catch accidental editing errors:
+
+```bash
+Rscript -e 'files <- list.files("scripts", pattern="[.]R$", full.names=TRUE); invisible(lapply(files, parse))'
+```
+
+The reusable templates need a smaller core set; install packages for the branch being run rather than assuming one package list covers every script:
+
+```r
+install.packages(c("ggplot2", "vegan", "igraph", "dplyr", "tidyr"))
+```
+
+Project-specific scripts may additionally require `tidyverse`, `data.table`, `randomForest`, `xgboost`, `lme4`, `lmerTest`, `broom.mixed`, `ggraph`, `ggridges`, `patchwork`, `ggsci`, `scales`, `lubridate`, or `linkET`. The exact package list is at the top of each script. Install those packages in the R environment used by `Rscript`; on offline compute nodes, install them before submitting the job. `mantel_env_community_heatmap.R` also contains a GitHub installation line for `linkET`, so review that script and prepare the package in advance when compute-node network access is unavailable.
+
+### Reusable template summary
+
+| Category | Template | Input form | Default approach |
 |---|---|---|---|
-| Diversity | `scripts/diversity_alpha_beta.R` | alpha diversity, PCoA, PERMANOVA, beta dispersion | Bray-Curtis, 9999 permutations |
-| Differential abundance | `scripts/differential_abundance_compositional.R` | contrasts, volcano, top feature bars | CLR transform, linear models, BH-FDR |
-| Biomarkers | `scripts/biomarker_discovery_nonparametric.R` | biomarker candidates, effect sizes, heatmap | Kruskal-Wallis, Wilcoxon, BH-FDR |
-| Correlation / network | `scripts/network_association_analysis.R` | edge table, node metrics, network plot | CLR + Spearman + BH-FDR |
-| Functional profile | `scripts/functional_profile_analysis.R` | top functions, PCoA, differential tests | Bray-Curtis + CLR models |
-| Taxa over time/space | `scripts/taxa_time_rank_spacetime.R` | target taxa dynamics, rank diversity | long-table summaries |
-| Disturbance response | `scripts/disturbance_event_response.R` | event PERMANOVA, env tests, focal taxa models | longitudinal screening |
+| Diversity | `scripts/diversity_alpha_beta.R` | sample-by-feature matrix + metadata | alpha diversity, PCoA, PERMANOVA, beta dispersion |
+| Differential abundance | `scripts/differential_abundance_compositional.R` | sample-by-feature matrix + group/covariates | CLR linear models, contrasts, volcano, BH-FDR |
+| Biomarkers | `scripts/biomarker_discovery_nonparametric.R` | sample-by-feature matrix + group | Kruskal-Wallis, Wilcoxon, effect sizes, BH-FDR |
+| Correlation / network | `scripts/network_association_analysis.R` | sample-by-feature matrix | CLR + Spearman + BH-FDR, edge/node tables |
+| Functional profile | `scripts/functional_profile_analysis.R` | function-by-sample or sample-by-function matrix | top functions, Bray-Curtis PCoA, CLR models |
+| Taxa over time/space | `scripts/taxa_time_rank_spacetime.R` | main pipeline long table; optional metadata | target-taxa dynamics, rank diversity, composition |
+| Disturbance response | `scripts/disturbance_event_response.R` | sample-by-feature matrix + longitudinal/event metadata | event PERMANOVA, environmental tests, focal-taxa models |
+
+`scripts/analysis_common.R` is a shared helper and should not be run by itself.
+
+### Project-specific analysis scripts
+
+These scripts cover additional branches that were previously easy to miss. Their expected columns are documented at the top of each file, and most use hard-coded input/output variables rather than `MC_CONFIG`.
+
+| Analysis | Script | Main input |
+|---|---|---|
+| community assembly null model + depth networks | `scripts/community_assembly_network.R` | main genus long table with `sample_id`, `domain`, `rank`, `lineage`, `marker_rpm`, `depth` |
+| domain-to-genus temporal disturbance dynamics | `scripts/domain2genus_dynamic_rpm_analysis.R` | adapted long table with `date`, site/depth fields, `domain`, `genus`, `rpm` |
+| top taxa reaching a cumulative abundance threshold | `scripts/top_percent_taxa_by_rank.R` | adapted rank-long table with time/site/depth fields, `domain`, `lineage`, `rpm` |
+| environment vs alpha/community structure | `scripts/env_factor_microbiome_structure.R` | main genus long table + numeric environmental metadata |
+| environment-explained taxa/functions | `scripts/env_explained_variation_taxa_functions.R` | main genus long table + environmental metadata + optional function table |
+| Mantel and environmental correlation heatmap | `scripts/mantel_env_community_heatmap.R` | environmental table + `sample_id/domain/taxon/abundance` community long table |
+| microbe–ARG correlations | `scripts/microb_ARGs_correlation.R` | main genus long table + long or wide ARG table |
+| RF/XGBoost driver screening and model validation | `scripts/key_driver_ML_validation.R` | environmental metadata + standardized long response table |
+| RF importance and abundance ridgeline plot | `scripts/plot_rf_importance_ridgeline.R` | RF importance table + specially prepared abundance-long table |
+
+These branches are optional, not mandatory sequential stages. A common analysis order is QC → diversity/composition → differential features or biomarkers → environmental/network analyses → focused validation. Run only the branches justified by the study design.
+
+### Direct long-table input versus feature matrices
+
+The main pipeline writes a tidy long table. The following project scripts can use that table directly after their file path and metadata-column names are configured:
+
+- `taxa_time_rank_spacetime.R`
+- `community_assembly_network.R`
+- `env_factor_microbiome_structure.R`
+- `env_explained_variation_taxa_functions.R`
+- `microb_ARGs_correlation.R`
+
+The reusable diversity, differential, biomarker, and generic network templates expect a wide sample-by-feature table by default. They do not pivot the main long table automatically. One reproducible conversion for a genus-level matrix is:
+
+```r
+library(dplyr)
+library(tidyr)
+
+dir.create("analysis_input", recursive = TRUE, showWarnings = FALSE)
+
+x <- read.delim(
+  "metamarker_profile_out/all.marker_rpm.genus.long.tsv",
+  sep = "\t",
+  check.names = FALSE
+)
+
+genus <- x |>
+  filter(rank == "genus") |>
+  mutate(
+    lineage_id = gsub("|", "_", lineage, fixed = TRUE),
+    feature_id = paste(domain, marker, paste0(rank, "__", lineage_id), sep = "|")
+  ) |>
+  group_by(sample_id, feature_id) |>
+  summarise(abundance = sum(marker_rpm, na.rm = TRUE), .groups = "drop")
+
+genus_wide <- genus |>
+  pivot_wider(names_from = feature_id, values_from = abundance, values_fill = 0)
+
+write.table(
+  genus_wide,
+  "analysis_input/genus_marker_rpm.sample_rows.tsv",
+  sep = "\t",
+  quote = FALSE,
+  row.names = FALSE
+)
+```
+
+In the selected reusable template, set:
+
+```r
+MC_CONFIG <- list(
+  table = "analysis_input/genus_marker_rpm.sample_rows.tsv",
+  metadata = "metadata.tsv",
+  `table-format` = "sample_rows",
+  group = "group",
+  outdir = "analysis_out/example"
+)
+```
+
+The separate `metadata.tsv` must contain one row per `sample_id`. The IDs must match those in the matrix exactly. Avoid combining 16S, 18S, and ITS into a single ecological composition unless that comparison is explicitly justified; filtering the main long table by `marker` or `domain` before pivoting is often more interpretable.
 
 ### Long-table input example
 

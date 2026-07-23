@@ -9,15 +9,15 @@ Workflow
 --------
 1. Count clean paired-end reads.
 2. Extract marker candidate reads with BBDuk.
-3. Align marker candidate R1/R2 reads together with one minimap2 call and write mate-labeled PAF.
-4. Parse PAF with Python + Polars and calculate marker RPM/RPKM.
+3. Stream minibwa SAM output into samtools and write BAM.
+4. Stream BAM records, keep only best mate hits, and calculate marker RPM/RPKM with Polars.
 
 Design notes
 ------------
-- External align/extract tools are still BBDuk and minimap2.
+- External align/extract tools are BBDuk and minibwa.
 - Polars is the abundance engine.
 - Abundance is parallelized at sample level, while extract/align are scheduled at sample-marker level.
-- R1/R2 are extracted independently and streamed into one minimap2 process per sample-marker task.
+- R1/R2 are extracted independently and streamed into one minibwa process per sample-marker task.
   Query names are normalized to /1 and /2 mate suffixes so the parser can recover mate pairs by read ID.
 - R1/R2 taxonomic conflicts are arbitrated at pair level:
   the better mate hit wins and both mates are assigned to that winner.
@@ -31,7 +31,8 @@ Python:
 
 External:
   bbduk.sh
-  minimap2
+  minibwa
+  samtools
   seqkit  optional; used by default for fast read counting when available
 
 Example
@@ -55,7 +56,6 @@ import re
 import shutil
 import subprocess
 import sys
-import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, asdict
@@ -63,7 +63,7 @@ from datetime import datetime
 from multiprocessing import get_context
 from pathlib import Path
 from textwrap import dedent
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, TextIO, Tuple
 
 from rich.console import Console
 from rich.logging import RichHandler
@@ -80,6 +80,8 @@ from rich.progress import (
 )
 from rich.table import Table
 from rich_argparse import RawDescriptionRichHelpFormatter
+
+from .alignment import read_bam_best_hits as stream_bam_best_hits
 
 
 PROGRAM = Path(sys.argv[0]).name
@@ -98,8 +100,8 @@ DEFAULT_SEQKIT_THREADS = "auto"
 DEFAULT_SEQKIT_MAX_THREADS = 4
 DEFAULT_BBDUK_THREADS = "auto"
 DEFAULT_BBDUK_MAX_THREADS = 12
-DEFAULT_MINIMAP2_THREADS = "auto"
-DEFAULT_MINIMAP2_MAX_THREADS = 12
+DEFAULT_MINIBWA_THREADS = "auto"
+DEFAULT_MINIBWA_MAX_THREADS = 12
 DEFAULT_ABUNDANCE_JOBS = "auto"
 DEFAULT_POLARS_THREADS = 2
 DEFAULT_BBMAP_MEM = "64G"
@@ -109,8 +111,8 @@ DEFAULT_HDIST = {"16S": 0, "18S": 0, "ITS": 0}
 DEFAULT_MKH = {"16S": 1, "18S": 1, "ITS": 1}
 DEFAULT_MINK = {"16S": 0, "18S": 0, "ITS": 0}
 
-DEFAULT_MINIMAP2_PRESET = "sr"
-DEFAULT_MINIMAP2_N = 10
+DEFAULT_MINIBWA_PRESET = "sr"
+DEFAULT_MINIBWA_N = 10
 
 DEFAULT_MIN_IDENTITY = {"16S": 0.97, "18S": 0.97, "ITS": 0.95}
 DEFAULT_MIN_ALN_LEN = {"16S": 80, "18S": 80, "ITS": 80}
@@ -188,7 +190,7 @@ class Config:
     total_thread_budget: int
     seqkit_threads: int
     bbduk_threads: int
-    minimap2_threads: int
+    minibwa_threads: int
     abundance_jobs: int
     polars_threads: int
     bbmap_mem: str
@@ -197,8 +199,8 @@ class Config:
     hdist: Dict[str, int]
     mkh: Dict[str, int]
     mink: Dict[str, int]
-    minimap2_preset: str
-    minimap2_n: int
+    minibwa_preset: str
+    minibwa_n: int
 
     min_identity: Dict[str, float]
     min_aln_len: Dict[str, int]
@@ -425,6 +427,16 @@ def write_command(paths: Paths, stage: str, sample_id: str, cmd: Sequence[str]) 
         out.write(shlex_join([str(x) for x in cmd]) + "\n\n")
 
 
+def write_pipeline_command(paths: Paths, stage: str, sample_id: str, commands: Sequence[Sequence[str]]) -> None:
+    d = Path(paths.command_dir) / stage
+    ensure_dir(d)
+    f = d / f"{sample_id}.commands.txt"
+    with open(f, "a", encoding="utf-8") as out:
+        out.write(f"# [{now()}] stage={stage} sample_id={sample_id}\n")
+        out.write(f"cd {Path.cwd()}\n")
+        out.write(" | ".join(shlex_join([str(x) for x in cmd]) for cmd in commands) + "\n\n")
+
+
 def run_cmd(
     cmd: Sequence[str],
     log_file: str,
@@ -459,6 +471,16 @@ def command_exists(tool: str) -> bool:
 def require_file(label: str, path: str, opt: str) -> None:
     if not Path(path).is_file() or Path(path).stat().st_size == 0:
         raise FileNotFoundError(f"Missing {label}: {path}. Provide {opt} or --ref-dir.")
+
+
+def require_minibwa_index(label: str, prefix: str, opt: str) -> None:
+    components = [Path(f"{prefix}{suffix}") for suffix in (".l2b", ".mbw")]
+    missing = [str(path) for path in components if not path.is_file() or path.stat().st_size == 0]
+    if missing:
+        raise FileNotFoundError(
+            f"Missing {label} minibwa index component(s): {', '.join(missing)}. "
+            f"Build the index with 'minibwa index <reference.fa>' or provide {opt}."
+        )
 
 
 def init_paths(outdir: str) -> Paths:
@@ -602,9 +624,9 @@ def read_config(args: argparse.Namespace, paths: Paths, logger: logging.Logger) 
     ref_18s = args.ref_18s or str(Path(ref_dir) / f"{SILVA_REF_PREFIX}.dna.euk.shortid.fasta")
     ref_its = args.ref_its or str(Path(ref_dir) / f"{UNITE_REF_PREFIX}.shortid.fasta")
 
-    index_16s = args.index_16s or f"{ref_16s}.mmi"
-    index_18s = args.index_18s or f"{ref_18s}.mmi"
-    index_its = args.index_its or f"{ref_its}.mmi"
+    index_16s = args.index_16s or ref_16s
+    index_18s = args.index_18s or ref_18s
+    index_its = args.index_its or ref_its
     taxonomy = args.taxonomy or str(Path(ref_dir) / "ref_taxonomy.tsv")
 
     markers = normalize_markers(args.markers)
@@ -613,7 +635,7 @@ def read_config(args: argparse.Namespace, paths: Paths, logger: logging.Logger) 
     total_budget = args.jobs * args.threads_per_sample
     seqkit_threads = resolve_tool_threads("seqkit", str(args.seqkit_threads), args.seqkit_max_threads, args.threads_per_sample, logger)
     bbduk_threads = resolve_tool_threads("BBDuk", str(args.bbduk_threads), args.bbduk_max_threads, args.threads_per_sample, logger)
-    minimap2_threads = resolve_tool_threads("minimap2", str(args.minimap2_threads), args.minimap2_max_threads, args.threads_per_sample, logger)
+    minibwa_threads = resolve_tool_threads("minibwa", str(args.minibwa_threads), args.minibwa_max_threads, args.threads_per_sample, logger)
 
     # abundance is sample-level parallel + Polars internal threads.
     if args.abundance_jobs == "auto":
@@ -638,7 +660,7 @@ def read_config(args: argparse.Namespace, paths: Paths, logger: logging.Logger) 
         total_thread_budget=total_budget,
         seqkit_threads=seqkit_threads,
         bbduk_threads=bbduk_threads,
-        minimap2_threads=minimap2_threads,
+        minibwa_threads=minibwa_threads,
         abundance_jobs=abundance_jobs,
         polars_threads=args.polars_threads,
         bbmap_mem=args.bbmap_mem,
@@ -646,8 +668,8 @@ def read_config(args: argparse.Namespace, paths: Paths, logger: logging.Logger) 
         hdist={"16S": args.hdist_16s, "18S": args.hdist_18s, "ITS": args.hdist_its},
         mkh={"16S": args.mkh_16s, "18S": args.mkh_18s, "ITS": args.mkh_its},
         mink={"16S": args.mink_16s, "18S": args.mink_18s, "ITS": args.mink_its},
-        minimap2_preset=args.minimap2_preset,
-        minimap2_n=args.minimap2_N,
+        minibwa_preset=args.minibwa_preset,
+        minibwa_n=args.minibwa_N,
         min_identity={"16S": args.min_identity_16s, "18S": args.min_identity_18s, "ITS": args.min_identity_its},
         min_aln_len={"16S": args.min_aln_len_16s, "18S": args.min_aln_len_18s, "ITS": args.min_aln_len_its},
         min_qcov={"16S": args.min_qcov_16s, "18S": args.min_qcov_18s, "ITS": args.min_qcov_its},
@@ -665,8 +687,10 @@ def check_dependencies(cfg: Config, logger: logging.Logger) -> None:
     missing = []
     if "extract" in cfg.steps and not command_exists("bbduk.sh"):
         missing.append("bbduk.sh")
-    if "align" in cfg.steps and not command_exists("minimap2"):
-        missing.append("minimap2")
+    if "align" in cfg.steps and not command_exists("minibwa"):
+        missing.append("minibwa")
+    if any(step in cfg.steps for step in ("align", "abundance")) and not command_exists("samtools"):
+        missing.append("samtools")
     if "reads_count" in cfg.steps and cfg.read_count_method == "seqkit" and not command_exists("seqkit"):
         missing.append("seqkit")
 
@@ -687,11 +711,11 @@ def check_dependencies(cfg: Config, logger: logging.Logger) -> None:
 
     if "align" in cfg.steps:
         if "16S" in cfg.markers:
-            require_file("16S minimap2 index", cfg.index_16s, "--index-16s")
+            require_minibwa_index("16S", cfg.index_16s, "--index-16s")
         if "18S" in cfg.markers:
-            require_file("18S minimap2 index", cfg.index_18s, "--index-18s")
+            require_minibwa_index("18S", cfg.index_18s, "--index-18s")
         if "ITS" in cfg.markers:
-            require_file("ITS minimap2 index", cfg.index_its, "--index-its")
+            require_minibwa_index("ITS", cfg.index_its, "--index-its")
 
     if "abundance" in cfg.steps:
         require_file("taxonomy table", cfg.taxonomy, "--taxonomy")
@@ -712,8 +736,8 @@ def print_run_plan(console: Console, cfg: Config, paths: Paths, samples: List[Sa
     table.add_row("CPU budget", str(cfg.total_thread_budget))
     table.add_row("seqkit threads", str(cfg.seqkit_threads))
     table.add_row("BBDuk threads", str(cfg.bbduk_threads))
-    table.add_row("minimap2 threads", str(cfg.minimap2_threads))
-    table.add_row("minimap2 mode", "R1/R2 mate-labeled single process")
+    table.add_row("minibwa threads", str(cfg.minibwa_threads))
+    table.add_row("alignment mode", "minibwa SAM | samtools BAM")
     table.add_row("abundance jobs", str(cfg.abundance_jobs))
     table.add_row("Polars threads/task", str(cfg.polars_threads))
     table.add_row("Outdir", paths.outdir)
@@ -1023,13 +1047,11 @@ def run_extract(samples: List[Sample], cfg: Config, paths: Paths, logger: loggin
     logger.info("[green]Step extract finished[/green]")
 
 
-def write_prefixed_fastq(src: Path, dst: Path, mate: str) -> None:
+def append_labeled_fastq(src: Path, out: TextIO, mate: str) -> None:
     line_no = 0
     mate_no = "1" if mate == "R1" else "2"
     opener = gzip.open if str(src).endswith(".gz") else open
-    with open(dst, "w", encoding="utf-8", buffering=1024 * 1024) as out, opener(
-        src, "rt", encoding="utf-8", errors="replace"
-    ) as inp:
+    with opener(src, "rt", encoding="utf-8", errors="replace") as inp:
         for line_no, line in enumerate(inp, start=1):
             if line_no % 4 == 1:
                 if not line.startswith("@"):
@@ -1046,20 +1068,11 @@ def write_prefixed_fastq(src: Path, dst: Path, mate: str) -> None:
         raise ValueError(f"FASTQ line count is not divisible by 4: {src} lines={line_no}")
 
 
-def stream_prefixed_fastq(src: Path, fifo: Path, mate: str, errors: List[BaseException]) -> None:
-    try:
-        write_prefixed_fastq(src, fifo, mate)
-    except BrokenPipeError as exc:
-        errors.append(exc)
-    except BaseException as exc:
-        errors.append(exc)
-
-
-def run_paired_minimap2(
+def run_minibwa_bam(
     cmd: Sequence[str],
     r1: Path,
     r2: Path,
-    out_paf: Path,
+    out_bam: Path,
     log_file: Path,
     stage: str,
     sample_id: str,
@@ -1067,92 +1080,103 @@ def run_paired_minimap2(
     paths: Paths,
 ) -> None:
     ensure_dir(log_file.parent)
-    ensure_dir(out_paf.parent)
+    ensure_dir(out_bam.parent)
 
-    fifo_dir = Path(paths.align_dir) / "tmp"
-    ensure_dir(fifo_dir)
-    tag = f"{sample_id}.{marker}.{os.getpid()}.{time.time_ns()}"
-    query_r1 = fifo_dir / f"{tag}.R1.fq"
-    query_r2 = fifo_dir / f"{tag}.R2.fq"
-    tmp_paf = out_paf.with_suffix(out_paf.suffix + ".tmp")
-
-    for p in [query_r1, query_r2, tmp_paf]:
-        p.unlink(missing_ok=True)
-
-    use_fifo = True
-    fifo_error = ""
-    try:
-        os.mkfifo(query_r1)
-        os.mkfifo(query_r2)
-    except OSError as exc:
-        use_fifo = False
-        fifo_error = str(exc)
-        for p in [query_r1, query_r2]:
-            p.unlink(missing_ok=True)
-        try:
-            write_prefixed_fastq(r1, query_r1, "R1")
-            write_prefixed_fastq(r2, query_r2, "R2")
-        except Exception:
-            for p in [query_r1, query_r2, tmp_paf]:
-                p.unlink(missing_ok=True)
-            raise
+    tmp_bam = out_bam.with_suffix(out_bam.suffix + ".tmp")
+    tmp_bam.unlink(missing_ok=True)
 
     runtime_cmd = [str(x) for x in cmd]
-    runtime_cmd[-2:] = [str(query_r1), str(query_r2)]
-    write_command(paths, stage, sample_id, runtime_cmd)
-    writer_errors: List[BaseException] = []
+    runtime_cmd[-1] = "-"
+    samtools_cmd = ["samtools", "view", "-b", "-o", str(tmp_bam), "-"]
+    write_pipeline_command(paths, stage, sample_id, [runtime_cmd, samtools_cmd])
     t0 = time.time()
 
     try:
-        with open(log_file, "w", encoding="utf-8") as log, open(tmp_paf, "w", encoding="utf-8") as paf:
+        with open(log_file, "w", encoding="utf-8") as log:
             log.write(f"[{now()}] [START] stage={stage} sample={sample_id} marker={marker}\n")
-            log.write(f"[{now()}] [INFO] R1 source={r1} streamed with query suffix /1\n")
-            log.write(f"[{now()}] [INFO] R2 source={r2} streamed with query suffix /2\n")
-            if not use_fifo:
-                log.write(f"[{now()}] [WARN] FIFO unavailable; using temporary prefixed FASTQ files: {fifo_error}\n")
-            log.write(f"[{now()}] [CMD] {shlex_join(runtime_cmd)}\n")
-            if use_fifo:
-                proc = subprocess.Popen(runtime_cmd, stdout=paf, stderr=log, text=True)
-                writers = [
-                    threading.Thread(target=stream_prefixed_fastq, args=(r1, query_r1, "R1", writer_errors), daemon=True),
-                    threading.Thread(target=stream_prefixed_fastq, args=(r2, query_r2, "R2", writer_errors), daemon=True),
-                ]
-                for th in writers:
-                    th.start()
-                returncode = proc.wait()
-                for th in writers:
-                    th.join()
-            else:
-                proc = subprocess.run(runtime_cmd, stdout=paf, stderr=log, text=True)
-                returncode = proc.returncode
+            log.write(f"[{now()}] [INFO] R1 source={r1} labeled with query suffix /1\n")
+            log.write(f"[{now()}] [INFO] R2 source={r2} labeled with query suffix /2\n")
+            log.write(f"[{now()}] [INFO] mates are mapped as independent reads in one stdin stream\n")
+            log.write(f"[{now()}] [CMD] {shlex_join(runtime_cmd)} | {shlex_join(samtools_cmd)}\n")
+            log.flush()
+            minibwa_proc = subprocess.Popen(
+                runtime_cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=log,
+                text=True,
+            )
+            if minibwa_proc.stdout is None:
+                minibwa_proc.terminate()
+                raise RuntimeError("Could not pipe minibwa SAM output to samtools")
+            try:
+                samtools_proc = subprocess.Popen(
+                    samtools_cmd,
+                    stdin=minibwa_proc.stdout,
+                    stdout=subprocess.DEVNULL,
+                    stderr=log,
+                    text=True,
+                )
+            except BaseException:
+                minibwa_proc.stdout.close()
+                minibwa_proc.terminate()
+                minibwa_proc.wait()
+                raise
+            minibwa_proc.stdout.close()
+            stream_error: Optional[BaseException] = None
+            try:
+                if minibwa_proc.stdin is None:
+                    raise RuntimeError("Could not open stdin for minibwa")
+                append_labeled_fastq(r1, minibwa_proc.stdin, "R1")
+                append_labeled_fastq(r2, minibwa_proc.stdin, "R2")
+            except BaseException as exc:
+                stream_error = exc
+            finally:
+                if minibwa_proc.stdin is not None:
+                    try:
+                        minibwa_proc.stdin.close()
+                    except BrokenPipeError:
+                        pass
+            minibwa_returncode = minibwa_proc.wait()
+            samtools_returncode = samtools_proc.wait()
             elapsed = format_seconds(time.time() - t0)
-            level = "DONE" if returncode == 0 else "ERROR"
-            log.write(f"[{now()}] [{level}] stage={stage} sample={sample_id} marker={marker} elapsed={elapsed} returncode={returncode}\n")
+            level = "DONE" if minibwa_returncode == 0 and samtools_returncode == 0 else "ERROR"
+            log.write(
+                f"[{now()}] [{level}] stage={stage} sample={sample_id} marker={marker} "
+                f"elapsed={elapsed} minibwa_returncode={minibwa_returncode} "
+                f"samtools_returncode={samtools_returncode}\n"
+            )
 
-        if returncode != 0:
-            raise RuntimeError(command_failure_message(f"minimap2 failed: sample={sample_id} marker={marker}", log_file))
+        if minibwa_returncode != 0:
+            raise RuntimeError(command_failure_message(f"minibwa failed: sample={sample_id} marker={marker}", log_file))
+        if samtools_returncode != 0:
+            raise RuntimeError(command_failure_message(f"samtools view failed: sample={sample_id} marker={marker}", log_file))
 
-        real_errors = [e for e in writer_errors if not isinstance(e, BrokenPipeError)]
-        if real_errors:
-            msg = "; ".join(str(e) for e in real_errors[:3])
-            raise RuntimeError(f"FASTQ streaming failed: sample={sample_id} marker={marker}; {msg}; log={log_file}")
+        if stream_error is not None:
+            raise RuntimeError(
+                f"FASTQ streaming failed: sample={sample_id} marker={marker}; "
+                f"{stream_error}; log={log_file}"
+            ) from stream_error
 
-        tmp_paf.replace(out_paf)
+        if not tmp_bam.is_file() or tmp_bam.stat().st_size == 0:
+            raise RuntimeError(f"samtools produced an empty BAM: sample={sample_id} marker={marker}; log={log_file}")
+        tmp_bam.replace(out_bam)
     finally:
-        for p in [query_r1, query_r2, tmp_paf]:
-            p.unlink(missing_ok=True)
+        tmp_bam.unlink(missing_ok=True)
 
 
 def align_one_marker(sample: Sample, marker: str, cfg: Config, paths: Paths) -> None:
     index = marker_index(cfg, marker)
     done = Path(paths.status_dir) / "align" / f"{sample.sample_id}.{marker}.done"
-    out_paf = Path(paths.align_dir) / marker / f"{sample.sample_id}.{marker}.pe.paf"
+    out_bam = Path(paths.align_dir) / marker / f"{sample.sample_id}.{marker}.bam"
     in_r1 = Path(paths.marker_dir) / marker / f"{sample.sample_id}.{marker}.R1.fq.gz"
     in_r2 = Path(paths.marker_dir) / marker / f"{sample.sample_id}.{marker}.R2.fq.gz"
-    log_file = Path(paths.task_log_dir) / f"align.{sample.sample_id}.{marker}.minimap2.log"
+    log_file = Path(paths.task_log_dir) / f"align.{sample.sample_id}.{marker}.minibwa.log"
 
-    if cfg.resume and not cfg.force and out_paf.exists() and done.exists():
-        return
+    if cfg.resume and not cfg.force and out_bam.exists() and done.exists():
+        checkpoint = done.read_text(encoding="utf-8", errors="replace")
+        if "aligner=minibwa" in checkpoint and "format=bam" in checkpoint:
+            return
 
     if not in_r1.exists():
         raise FileNotFoundError(f"Missing marker R1 reads: {in_r1}")
@@ -1160,28 +1184,33 @@ def align_one_marker(sample: Sample, marker: str, cfg: Config, paths: Paths) -> 
         raise FileNotFoundError(f"Missing marker R2 reads: {in_r2}")
 
     cmd = [
-        "minimap2",
-        "-x", cfg.minimap2_preset,
-        "-N", str(cfg.minimap2_n),
-        "-t", str(cfg.minimap2_threads),
+        "minibwa", "map",
+        "-u",
+        "-P",
+        "-x", cfg.minibwa_preset,
+        "-N", str(cfg.minibwa_n),
+        f"--outn={cfg.minibwa_n}",
+        "-t", str(cfg.minibwa_threads),
         index,
-        "R1_FIFO",
-        "R2_FIFO",
+        "STDIN",
     ]
-    run_paired_minimap2(cmd, in_r1, in_r2, out_paf, log_file, "align", sample.sample_id, marker, paths)
+    run_minibwa_bam(cmd, in_r1, in_r2, out_bam, log_file, "align", sample.sample_id, marker, paths)
 
-    done.write_text(f"sample_id={sample.sample_id}\tmarker={marker}\tout_paf={out_paf}\n", encoding="utf-8")
+    done.write_text(
+        f"sample_id={sample.sample_id}\tmarker={marker}\taligner=minibwa\tformat=bam\tout_bam={out_bam}\n",
+        encoding="utf-8",
+    )
     if not cfg.keep_task_logs:
         log_file.unlink(missing_ok=True)
 
 
 def run_align(samples: List[Sample], cfg: Config, paths: Paths, logger: logging.Logger) -> None:
-    logger.info("[bold cyan]Step 03 align: mate-labeled marker reads with minimap2[/bold cyan]")
+    logger.info("[bold cyan]Step 03 align: minibwa SAM streamed to BAM with samtools[/bold cyan]")
     tasks = [(s, marker) for s in samples for marker in cfg.markers]
-    jobs = calc_step_jobs(len(tasks), cfg.jobs, cfg.total_thread_budget, cfg.minimap2_threads)
+    jobs = calc_step_jobs(len(tasks), cfg.jobs, cfg.total_thread_budget, cfg.minibwa_threads)
     logger.info(
         f"align parallelism: tasks={len(tasks)}, jobs={jobs}, "
-        f"minimap2_threads={cfg.minimap2_threads}, cpu_budget={cfg.total_thread_budget}, mode=paired"
+        f"minibwa_threads={cfg.minibwa_threads}, cpu_budget={cfg.total_thread_budget}, mode=independent_mates"
     )
 
     progress_console = Console(stderr=True, width=terminal_width())
@@ -1210,17 +1239,16 @@ def run_align(samples: List[Sample], cfg: Config, paths: Paths, logger: logging.
     logger.info("[green]Step align finished[/green]")
 
 
-# ---------- Polars abundance worker globals ----------
+# ---------- Abundance worker globals ----------
 _TAX = None
-_RANKS_TO_OUTPUT: List[str] = []
+_TAX_REFS_BY_MARKER: Dict[str, set[str]] = {}
 
 
-def _abundance_worker_init(taxonomy_path: str, ranks_to_output: List[str], polars_threads: int) -> None:
+def _abundance_worker_init(taxonomy_path: str, markers: List[str], polars_threads: int) -> None:
     os.environ["POLARS_MAX_THREADS"] = str(polars_threads)
     import polars as pl
 
-    global _TAX, _RANKS_TO_OUTPUT
-    _RANKS_TO_OUTPUT = ranks_to_output
+    global _TAX, _TAX_REFS_BY_MARKER
 
     required_cols = ["ref_id", "marker", "euk_group"] + RANKS
     tax = pl.read_csv(
@@ -1233,10 +1261,15 @@ def _abundance_worker_init(taxonomy_path: str, ranks_to_output: List[str], polar
     missing = [c for c in required_cols if c not in tax.columns]
     if missing:
         raise ValueError(f"Taxonomy table missing columns: {','.join(missing)}")
-    tax = tax.select(required_cols).with_columns([pl.col(c).cast(pl.Utf8).str.strip_chars().alias(c) for c in required_cols])
+    tax = tax.select(required_cols).with_columns(
+        [pl.col(column).cast(pl.Utf8).str.strip_chars().alias(column) for column in required_cols]
+    )
     missing_euk_group_rows = tax.filter(pl.col("euk_group").is_null() | (pl.col("euk_group") == "")).height
     if missing_euk_group_rows:
-        raise ValueError(f"Taxonomy table has empty euk_group values: rows={missing_euk_group_rows}. Rebuild refs with scripts/build_ref_files.py.")
+        raise ValueError(
+            f"Taxonomy table has empty euk_group values: rows={missing_euk_group_rows}. "
+            "Rebuild refs with scripts/build_ref_files.py."
+        )
     tax = tax.with_columns(
         [
             pl.when(pl.col("domain").is_null() | (pl.col("domain") == ""))
@@ -1248,118 +1281,55 @@ def _abundance_worker_init(taxonomy_path: str, ranks_to_output: List[str], polar
                 .then(pl.lit("unidentified"))
                 .otherwise(pl.col(rank))
                 .alias(rank)
-                for rank in RANKS
-                if rank != "domain"
+                for rank in RANKS[1:]
             ],
         ]
     )
-    _TAX = tax
+    _TAX = tax.filter(pl.col("marker").is_in(markers))
+    _TAX_REFS_BY_MARKER = {
+        marker: set(_TAX.filter(pl.col("marker") == marker).get_column("ref_id").to_list())
+        for marker in markers
+    }
 
 
-def strip_pair_id_expr(colname: str):
-    import polars as pl
-    return (
-        pl.col(colname)
-        .cast(pl.Utf8)
-        .str.replace(r"/[12]$", "")
-    )
-
-
-def mate_from_query_expr(colname: str):
-    import polars as pl
-    q = pl.col(colname).cast(pl.Utf8)
-    return (
-        pl.when(q.str.ends_with("/1"))
-        .then(pl.lit("R1"))
-        .when(q.str.ends_with("/2"))
-        .then(pl.lit("R2"))
-        .otherwise(pl.lit("unknown"))
-    )
-
-
-def read_paf_best_hits(paf_path: str, marker: str, cfg_dict: Dict[str, Any]) -> Tuple[Any, Dict[str, int]]:
+def read_bam_best_hits(bam_path: str, marker: str, cfg_dict: Dict[str, Any]) -> Tuple[Any, Dict[str, int]]:
     import polars as pl
 
-    if not Path(paf_path).exists() or Path(paf_path).stat().st_size == 0:
-        empty = pl.DataFrame(
-            schema={
-                "pair_id": pl.Utf8,
-                "mate": pl.Utf8,
-                "target_id": pl.Utf8,
-                "target_len": pl.Int64,
-                "matches": pl.Int64,
-                "aln_len": pl.Int64,
-                "mapq": pl.Int64,
-                "identity": pl.Float64,
-                "qcov": pl.Float64,
-            }
-        )
-        return empty, {"total_alignments": 0, "passed_alignments": 0}
-
-    names = ["query_id", "query_len", "query_start", "query_end", "target_id", "target_len", "matches", "aln_len", "mapq"]
-    df = pl.read_csv(
-        paf_path,
-        separator="\t",
-        has_header=False,
-        columns=[0, 1, 2, 3, 5, 6, 9, 10, 11],
-        new_columns=names,
-        infer_schema_length=1000,
-        ignore_errors=True,
-        truncate_ragged_lines=True,
-        schema_overrides={
-            "query_id": pl.Utf8,
-            "query_len": pl.Int64,
-            "query_start": pl.Int64,
-            "query_end": pl.Int64,
-            "target_id": pl.Utf8,
-            "target_len": pl.Int64,
-            "matches": pl.Int64,
-            "aln_len": pl.Int64,
-            "mapq": pl.Int64,
-        },
+    records, stats = stream_bam_best_hits(
+        bam_path,
+        marker,
+        _TAX_REFS_BY_MARKER.get(marker, set()),
+        float(cfg_dict["min_identity"][marker]),
+        int(cfg_dict["min_aln_len"][marker]),
+        float(cfg_dict["min_qcov"][marker]),
+        int(cfg_dict["min_mapq"]),
     )
+    if records:
+        hits = pl.from_dicts(records)
+        taxonomy = _TAX.filter(pl.col("marker") == marker)
+        hits = hits.join(taxonomy, left_on="target_id", right_on="ref_id", how="inner")
+        if "ref_id" not in hits.columns:
+            hits = hits.with_columns(pl.col("target_id").alias("ref_id"))
+        return hits, stats
 
-    total_alignments = df.height
-    if total_alignments == 0:
-        return df, {"total_alignments": 0, "passed_alignments": 0}
-
-    tax_marker = _TAX.filter(pl.col("marker") == marker)
-
-    df = (
-        df.with_columns([
-            mate_from_query_expr("query_id").alias("mate"),
-            strip_pair_id_expr("query_id").alias("pair_id"),
-            (pl.col("matches") / pl.col("aln_len")).alias("identity"),
-            ((pl.col("query_end") - pl.col("query_start")) / pl.col("query_len")).alias("qcov"),
-        ])
-        .join(tax_marker, left_on="target_id", right_on="ref_id", how="inner")
-        .filter(
-            (pl.col("identity") >= float(cfg_dict["min_identity"][marker])) &
-            (pl.col("aln_len") >= int(cfg_dict["min_aln_len"][marker])) &
-            (pl.col("qcov") >= float(cfg_dict["min_qcov"][marker])) &
-            (pl.col("mapq") >= int(cfg_dict["min_mapq"]))
-        )
-    )
-
-    unknown_mates = df.filter(pl.col("mate") == "unknown").height
-    if unknown_mates:
-        raise ValueError(
-            f"PAF query IDs lack /1,/2 mate labels: {paf_path}. "
-            "Rerun the align step with the current paired minimap2 workflow."
-        )
-
-    passed_alignments = df.height
-    if passed_alignments == 0:
-        return df, {"total_alignments": total_alignments, "passed_alignments": 0}
-
-    best = (
-        df.sort(
-            ["pair_id", "mate", "identity", "aln_len", "matches", "mapq", "qcov", "target_len", "target_id"],
-            descending=[False, False, True, True, True, True, True, True, False],
-        )
-        .unique(subset=["pair_id", "mate"], keep="first", maintain_order=True)
-    )
-    return best, {"total_alignments": total_alignments, "passed_alignments": passed_alignments}
+    schema = {
+        "query_id": pl.Utf8,
+        "pair_id": pl.Utf8,
+        "mate": pl.Utf8,
+        "strand": pl.Utf8,
+        "target_id": pl.Utf8,
+        "target_len": pl.Int64,
+        "matches": pl.Int64,
+        "aln_len": pl.Int64,
+        "mapq": pl.Int64,
+        "identity": pl.Float64,
+        "qcov": pl.Float64,
+        "ref_id": pl.Utf8,
+        "marker": pl.Utf8,
+        "euk_group": pl.Utf8,
+        **{rank: pl.Utf8 for rank in RANKS},
+    }
+    return pl.DataFrame(schema=schema), stats
 
 
 def assign_pairs(hits):
@@ -1514,9 +1484,9 @@ def abundance_process_one_sample(payload: Dict[str, Any]) -> Dict[str, Any]:
         Path(p).touch()
 
     for marker in cfg_dict["markers"]:
-        paf = Path(paths["align_dir"]) / marker / f"{sample_id}.{marker}.pe.paf"
+        bam = Path(paths["align_dir"]) / marker / f"{sample_id}.{marker}.bam"
 
-        hits, hit_stats = read_paf_best_hits(str(paf), marker, cfg_dict)
+        hits, hit_stats = read_bam_best_hits(str(bam), marker, cfg_dict)
         assigned, astats = assign_pairs(hits)
 
         total_alignments = hit_stats["total_alignments"]
@@ -1665,7 +1635,7 @@ def merge_abundance_outputs(samples: List[Sample], ranks: List[str], paths: Path
 
 
 def run_abundance(samples: List[Sample], cfg: Config, paths: Paths, extra_cols: List[str], logger: logging.Logger) -> None:
-    logger.info("[bold cyan]Step 04 abundance: Polars PAF parser and RPM/RPKM calculation[/bold cyan]")
+    logger.info("[bold cyan]Step 04 abundance: streaming BAM parser and Polars RPM/RPKM calculation[/bold cyan]")
     if not Path(paths.clean_out).exists():
         raise FileNotFoundError(f"Reads-stat table not found: {paths.clean_out}")
 
@@ -1699,7 +1669,7 @@ def run_abundance(samples: List[Sample], cfg: Config, paths: Paths, extra_cols: 
             max_workers=jobs,
             mp_context=ctx,
             initializer=_abundance_worker_init,
-            initargs=(cfg.taxonomy, ranks, cfg.polars_threads),
+            initargs=(cfg.taxonomy, cfg.markers, cfg.polars_threads),
         ) as ex:
             futs = {ex.submit(abundance_process_one_sample, p): p["sample"]["sample_id"] for p in payloads}
             for fut in as_completed(futs):
@@ -1737,8 +1707,8 @@ def build_parser() -> argparse.ArgumentParser:
       --jobs                {DEFAULT_JOBS}
       --threads-per-sample  {DEFAULT_THREADS_PER_SAMPLE}
       --bbmap-mem           {DEFAULT_BBMAP_MEM}
-      --minimap2-preset     {DEFAULT_MINIMAP2_PRESET}
-      --minimap2-N          {DEFAULT_MINIMAP2_N}
+      --minibwa-preset      {DEFAULT_MINIBWA_PRESET}
+      --minibwa-N           {DEFAULT_MINIBWA_N}
       --abundance-jobs      auto
       --polars-threads      {DEFAULT_POLARS_THREADS}
 
@@ -1757,8 +1727,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     [bold green]R1/R2 conflict rule[/bold green]
 
-      R1 and R2 are aligned together in one minimap2 process per marker.
-      PAF query IDs are normalized to /1 and /2 during streaming.
+      R1 and R2 are labeled and streamed through one minibwa process per marker.
+      BAM query names are normalized to /1 and /2 during streaming.
       R1 and R2 are counted at read level but arbitrated at pair level.
       If R1/R2 disagree, the better mate hit wins:
       identity, aln_len, matches, MAPQ, qcov, target_len, mate, target_id.
@@ -1781,7 +1751,7 @@ def build_parser() -> argparse.ArgumentParser:
         Workflow components:
           seqkit/Python read counting
           BBDuk candidate-read extraction
-          mate-labeled R1/R2 minimap2 PAF alignment
+          minibwa SAM streamed to BAM with samtools
           Polars abundance parser
         """),
         epilog=epilog,
@@ -1799,9 +1769,9 @@ def build_parser() -> argparse.ArgumentParser:
     ref.add_argument("--ref-16s", metavar="FILE", help="Override 16S reference FASTA for BBDuk.")
     ref.add_argument("--ref-18s", metavar="FILE", help="Override 18S reference FASTA for BBDuk.")
     ref.add_argument("--ref-its", metavar="FILE", help="Override ITS reference FASTA for BBDuk.")
-    ref.add_argument("--index-16s", metavar="FILE", help="Override minimap2 index for 16S.")
-    ref.add_argument("--index-18s", metavar="FILE", help="Override minimap2 index for 18S.")
-    ref.add_argument("--index-its", metavar="FILE", help="Override minimap2 index for ITS.")
+    ref.add_argument("--index-16s", metavar="PREFIX", help="Override minibwa index prefix for 16S.")
+    ref.add_argument("--index-18s", metavar="PREFIX", help="Override minibwa index prefix for 18S.")
+    ref.add_argument("--index-its", metavar="PREFIX", help="Override minibwa index prefix for ITS.")
     ref.add_argument("--taxonomy", metavar="FILE", help="Override ref_id/marker/domain/euk_group/ranks taxonomy TSV.")
 
     flow = p.add_argument_group("Optional arguments - workflow control")
@@ -1817,8 +1787,8 @@ def build_parser() -> argparse.ArgumentParser:
     par.add_argument("--seqkit-max-threads", type=int, default=DEFAULT_SEQKIT_MAX_THREADS, metavar="INT", help=f"seqkit thread cap. Default: {DEFAULT_SEQKIT_MAX_THREADS}.")
     par.add_argument("--bbduk-threads", default=DEFAULT_BBDUK_THREADS, metavar="INT|auto", help="BBDuk threads per sample. Default: auto.")
     par.add_argument("--bbduk-max-threads", type=int, default=DEFAULT_BBDUK_MAX_THREADS, metavar="INT", help=f"BBDuk thread cap. Default: {DEFAULT_BBDUK_MAX_THREADS}.")
-    par.add_argument("--minimap2-threads", default=DEFAULT_MINIMAP2_THREADS, metavar="INT|auto", help="minimap2 threads per sample. Default: auto.")
-    par.add_argument("--minimap2-max-threads", type=int, default=DEFAULT_MINIMAP2_MAX_THREADS, metavar="INT", help=f"minimap2 thread cap. Default: {DEFAULT_MINIMAP2_MAX_THREADS}.")
+    par.add_argument("--minibwa-threads", default=DEFAULT_MINIBWA_THREADS, metavar="INT|auto", help="minibwa threads per sample. Default: auto.")
+    par.add_argument("--minibwa-max-threads", type=int, default=DEFAULT_MINIBWA_MAX_THREADS, metavar="INT", help=f"minibwa thread cap. Default: {DEFAULT_MINIBWA_MAX_THREADS}.")
     par.add_argument("--abundance-jobs", default=DEFAULT_ABUNDANCE_JOBS, metavar="INT|auto", help="Parallel sample-level Polars abundance jobs. Default: auto.")
     par.add_argument("--polars-threads", type=int, default=DEFAULT_POLARS_THREADS, metavar="INT", help=f"Polars threads per abundance job. Default: {DEFAULT_POLARS_THREADS}.")
     par.add_argument("--bbmap-mem", default=DEFAULT_BBMAP_MEM, metavar="STR", help=f"BBDuk Java heap. Default: {DEFAULT_BBMAP_MEM}.")
@@ -1831,9 +1801,9 @@ def build_parser() -> argparse.ArgumentParser:
         bbduk.add_argument(f"--mkh-{m}", type=int, default=DEFAULT_MKH[upper], metavar="INT", help=f"Default: {DEFAULT_MKH[upper]}.")
         bbduk.add_argument(f"--mink-{m}", type=int, default=DEFAULT_MINK[upper], metavar="INT", help=f"0 disables. Default: {DEFAULT_MINK[upper]}.")
 
-    mm = p.add_argument_group("Optional arguments - minimap2 parameters")
-    mm.add_argument("--minimap2-preset", default=DEFAULT_MINIMAP2_PRESET, metavar="STR", help=f"Default: {DEFAULT_MINIMAP2_PRESET}.")
-    mm.add_argument("--minimap2-N", type=int, default=DEFAULT_MINIMAP2_N, metavar="INT", help=f"Default: {DEFAULT_MINIMAP2_N}.")
+    mb = p.add_argument_group("Optional arguments - minibwa parameters")
+    mb.add_argument("--minibwa-preset", default=DEFAULT_MINIBWA_PRESET, choices=["sr", "lr", "adap"], metavar="STR", help=f"Default: {DEFAULT_MINIBWA_PRESET}.")
+    mb.add_argument("--minibwa-N", type=int, default=DEFAULT_MINIBWA_N, metavar="INT", help=f"Retain and output up to N secondary alignments. Default: {DEFAULT_MINIBWA_N}.")
 
     filt = p.add_argument_group("Optional arguments - abundance filters")
     filt.add_argument("--min-identity-16s", type=float, default=DEFAULT_MIN_IDENTITY["16S"], metavar="FLOAT", help="Default: 0.97.")
@@ -1878,12 +1848,15 @@ def validate_cli(args: argparse.Namespace) -> None:
         if not (args.sample_id and args.r1 and args.r2):
             raise ValueError("Missing input. Use --input data_path.tsv or --sample-id with --r1 and --r2.")
 
-    for name in ["jobs", "threads_per_sample", "seqkit_max_threads", "bbduk_max_threads", "minimap2_max_threads", "polars_threads"]:
+    for name in ["jobs", "threads_per_sample", "seqkit_max_threads", "bbduk_max_threads", "minibwa_max_threads", "polars_threads"]:
         if int(getattr(args, name)) < 1:
             raise ValueError(f"--{name.replace('_', '-')} must be positive.")
 
     if args.abundance_jobs != "auto" and int(args.abundance_jobs) < 1:
         raise ValueError("--abundance-jobs must be positive or auto.")
+
+    if args.minibwa_N < 0:
+        raise ValueError("--minibwa-N must be zero or positive.")
 
 
 def cleanup_tmp(paths: Paths, logger: logging.Logger) -> None:

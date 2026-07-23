@@ -5,7 +5,7 @@
 Extract marker reads assigned to a target lineage and assemble them with miniasm.
 
 The selection logic mirrors metamarker_profile abundance assignment:
-  1. parse mate-labeled PAF query IDs ending in /1 or /2;
+  1. stream BAM alignments and recover mate identity from flags or /1,/2 names;
   2. keep the best valid hit per pair_id + mate;
   3. arbitrate R1/R2 conflicts at pair level;
   4. extract reads assigned to the requested rank/lineage.
@@ -48,6 +48,13 @@ from rich.progress import (
 )
 from rich.table import Table
 from rich_argparse import RawDescriptionRichHelpFormatter
+
+try:
+    from metamarker_profile.alignment import read_bam_best_hits as stream_bam_best_hits
+except ModuleNotFoundError:
+    # Support direct execution from a source checkout without requiring installation.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from metamarker_profile.alignment import read_bam_best_hits as stream_bam_best_hits
 
 
 RANKS = ["domain", "phylum", "class", "order", "family", "genus", "species"]
@@ -128,7 +135,7 @@ class SelectResult:
     index: int
     sample_id: str
     marker: str
-    paf_path: Path
+    alignment_path: Path
     best_hits: int
     selected_reads: int
     elapsed: float
@@ -394,27 +401,6 @@ def normalize_read_id(header_or_query: str) -> str:
     return name
 
 
-def mate_from_query(query_id: str) -> str:
-    if query_id.endswith("/1"):
-        return "R1"
-    if query_id.endswith("/2"):
-        return "R2"
-    return "unknown"
-
-
-def better_hit(candidate: Hit, current: Optional[Hit]) -> bool:
-    if current is None:
-        return True
-    for attr in ["identity", "aln_len", "matches", "mapq", "qcov", "target_len"]:
-        a = getattr(candidate, attr)
-        b = getattr(current, attr)
-        if a > b:
-            return True
-        if a < b:
-            return False
-    return candidate.target_id < current.target_id
-
-
 def better_winner(candidate: Hit, current: Optional[Hit]) -> bool:
     if current is None:
         return True
@@ -430,8 +416,8 @@ def better_winner(candidate: Hit, current: Optional[Hit]) -> bool:
     return candidate.target_id < current.target_id
 
 
-def parse_paf_best_hits(
-    paf_path: Path,
+def parse_bam_best_hits(
+    bam_path: Path,
     sample_id: str,
     marker: str,
     taxonomy: Dict[str, Dict[str, str]],
@@ -440,69 +426,35 @@ def parse_paf_best_hits(
     min_qcov: Dict[str, float],
     min_mapq: int,
 ) -> Dict[Tuple[str, str], Hit]:
+    records, _ = stream_bam_best_hits(
+        bam_path,
+        marker,
+        taxonomy,
+        min_identity[marker],
+        min_aln_len[marker],
+        min_qcov[marker],
+        min_mapq,
+    )
     best: Dict[Tuple[str, str], Hit] = {}
-    if not paf_path.exists() or paf_path.stat().st_size == 0:
-        return best
-
-    with open(paf_path, "r", encoding="utf-8", errors="replace") as fh:
-        for line_no, line in enumerate(fh, start=1):
-            fields = line.rstrip("\n").split("\t")
-            if len(fields) < 12:
-                continue
-            try:
-                query_id = fields[0]
-                query_len = int(fields[1])
-                query_start = int(fields[2])
-                query_end = int(fields[3])
-                strand = fields[4]
-                target_id = fields[5]
-                target_len = int(fields[6])
-                matches = int(fields[9])
-                aln_len = int(fields[10])
-                mapq = int(fields[11])
-            except ValueError:
-                continue
-            if query_len <= 0 or aln_len <= 0:
-                continue
-
-            rec = taxonomy.get(target_id)
-            if not rec or rec.get("marker") != marker:
-                continue
-
-            identity = matches / float(aln_len)
-            qcov = (query_end - query_start) / float(query_len)
-            if identity < min_identity[marker]:
-                continue
-            if aln_len < min_aln_len[marker]:
-                continue
-            if qcov < min_qcov[marker]:
-                continue
-            if mapq < min_mapq:
-                continue
-
-            mate = mate_from_query(query_id)
-            if mate == "unknown":
-                raise ValueError(f"PAF query ID lacks /1 or /2 mate label at {paf_path}:{line_no}: {query_id}")
-            pair_id = normalize_read_id(query_id)
-            hit = Hit(
-                sample_id=sample_id,
-                marker=marker,
-                query_id=query_id,
-                pair_id=pair_id,
-                mate=mate,
-                strand=strand,
-                target_id=target_id,
-                target_len=target_len,
-                matches=matches,
-                aln_len=aln_len,
-                mapq=mapq,
-                identity=identity,
-                qcov=qcov,
-                taxonomy=rec,
-            )
-            key = (pair_id, mate)
-            if better_hit(hit, best.get(key)):
-                best[key] = hit
+    for record in records:
+        target_id = str(record["target_id"])
+        hit = Hit(
+            sample_id=sample_id,
+            marker=marker,
+            query_id=str(record["query_id"]),
+            pair_id=str(record["pair_id"]),
+            mate=str(record["mate"]),
+            strand=str(record["strand"]),
+            target_id=target_id,
+            target_len=int(record["target_len"]),
+            matches=int(record["matches"]),
+            aln_len=int(record["aln_len"]),
+            mapq=int(record["mapq"]),
+            identity=float(record["identity"]),
+            qcov=float(record["qcov"]),
+            taxonomy=taxonomy[target_id],
+        )
+        best[(hit.pair_id, hit.mate)] = hit
     return best
 
 
@@ -626,9 +578,9 @@ def select_sample_marker(
     mode: str,
 ) -> SelectResult:
     t0 = time.perf_counter()
-    paf = pipeline_outdir / "03_align" / marker / f"{sample_id}.{marker}.pe.paf"
-    hits = parse_paf_best_hits(
-        paf,
+    bam = pipeline_outdir / "03_align" / marker / f"{sample_id}.{marker}.bam"
+    hits = parse_bam_best_hits(
+        bam,
         sample_id,
         marker,
         taxonomy,
@@ -643,7 +595,7 @@ def select_sample_marker(
         index=index,
         sample_id=sample_id,
         marker=marker,
-        paf_path=paf,
+        alignment_path=bam,
         best_hits=len(hits),
         selected_reads=len(selected),
         elapsed=elapsed,
@@ -675,9 +627,9 @@ def select_lineage_reads_parallel(
 
     results: List[SelectResult] = []
     max_workers = max(1, min(jobs, len(tasks) or 1))
-    progress_ctx = progress_bar(console, "parse_paf", len(tasks)) if console and not quiet and tasks else nullcontext(None)
+    progress_ctx = progress_bar(console, "parse_bam", len(tasks)) if console and not quiet and tasks else nullcontext(None)
     with progress_ctx as progress:
-        task_id = progress.add_task("sample-marker PAF", total=len(tasks)) if progress else None
+        task_id = progress.add_task("sample-marker BAM", total=len(tasks)) if progress else None
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futs = {
                 executor.submit(
@@ -1090,7 +1042,7 @@ def input_help_text() -> str:
          run_config.tsv
          02_marker_reads/<MARKER>/<SAMPLE>.<MARKER>.R1.fq.gz
          02_marker_reads/<MARKER>/<SAMPLE>.<MARKER>.R2.fq.gz
-         03_align/<MARKER>/<SAMPLE>.<MARKER>.pe.paf
+         03_align/<MARKER>/<SAMPLE>.<MARKER>.bam
 
        The taxonomy TSV is read from run_config.tsv unless --taxonomy is set.
        Required taxonomy columns:
@@ -1099,8 +1051,8 @@ def input_help_text() -> str:
 
        euk_group is metadata for eukaryotic group separation, not a rank.
 
-       PAF query IDs must end in /1 or /2. The script strips that mate suffix
-       and pairs mates by normalized read ID.
+       BAM query names normally end in /1 or /2. The script uses those suffixes
+       or the SAM first/second-mate flags, then pairs reads by normalized ID.
 
     2. Assembly-only mode
 
@@ -1171,7 +1123,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=dedent("""
         [bold]Extract reads assigned to a target lineage and assemble marker segments.[/bold]
 
-        The script first reproduces metamarker_profile read assignment from PAF,
+        The script first reproduces metamarker_profile read assignment from BAM,
         writes a flat set of selected FASTQ/TSV files, then assembles
         merged_segments.fq.gz using minimap2 all-vs-all overlaps and miniasm.
         """),
@@ -1214,7 +1166,7 @@ def build_parser() -> argparse.ArgumentParser:
     inp.add_argument("--output-dir", metavar="DIR", help="Output directory. Default: OUTDIR/lineage_extract/<rank>_<lineage>.")
 
     asm = p.add_argument_group("Optional arguments - assembly")
-    asm.add_argument("--no-orient", action="store_true", help="Do not reverse-complement reads whose best PAF hit is on the minus strand. Default: false.")
+    asm.add_argument("--no-orient", action="store_true", help="Do not reverse-complement reads whose best BAM alignment is on the minus strand. Default: false.")
     asm.add_argument(
         "--assembler",
         choices=["miniasm", "none"],
@@ -1228,7 +1180,7 @@ def build_parser() -> argparse.ArgumentParser:
     asm.add_argument("--min-contig-len", type=int, default=0, metavar="INT", help="Minimum contig length exported from GFA to FASTA. Default: 0.")
 
     run = p.add_argument_group("Optional arguments - runtime, resume and logging")
-    run.add_argument("--jobs", type=int, default=DEFAULT_JOBS, metavar="INT", help=f"Parallel sample-marker PAF parsing jobs. Default: {DEFAULT_JOBS}.")
+    run.add_argument("--jobs", type=int, default=DEFAULT_JOBS, metavar="INT", help=f"Parallel sample-marker BAM parsing jobs. Default: {DEFAULT_JOBS}.")
     run.add_argument("--force", action="store_true", help="Recompute outputs even when resume checks pass. Default: false.")
     run.add_argument("--no-resume", action="store_true", help="Disable checkpoint/output checks. Default: false.")
     run.add_argument("--quiet", action="store_true", help="Suppress Rich run-plan and progress details. Default: false.")
@@ -1359,8 +1311,9 @@ def main() -> int:
         print_run_plan(console, args, output_dir, run_log, "lineage-extract", markers=markers, sample_count=len(samples))
 
     if resume_ready(run_log, "lineage_extract", extraction_outputs(output_dir), args.force, args.no_resume):
-        console_log(console, run_log, "RESUME", "lineage extraction outputs already completed; skipping PAF/FASTQ scan.", "yellow")
+        console_log(console, run_log, "RESUME", "lineage extraction outputs already completed; skipping BAM/FASTQ scan.", "yellow")
     else:
+        require_tool("samtools")
         select_t0 = time.perf_counter()
         selected, select_results = select_lineage_reads_parallel(
             samples,
