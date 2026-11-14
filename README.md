@@ -26,7 +26,7 @@ The pipeline:
 
 1. counts clean reads from paired FASTQ files;
 2. extracts candidate marker reads with **BBDuk**;
-3. aligns extracted reads to marker references with **minibwa**;
+3. aligns extracted reads to marker references with **minimap2**;
 4. assigns reads to taxonomy using a combined reference taxonomy table;
 5. reports marker abundance as **RPM** and **RPKM-like length-normalized marker abundance**.
 
@@ -94,7 +94,7 @@ Decide these before building the sample sheet:
 | Decision | Recommended starting value | Notes |
 |---|---|---|
 | marker set | `16S,ITS` | add `18S` with `16S,18S,ITS` when broad eukaryotic SSU signal is needed |
-| taxonomy rank | `genus` | more conservative for ecological comparisons; the program default is `species` |
+| taxonomy rank | `genus` | more conservative for ecological comparisons; the program default is `genus` |
 | output directory | `metamarker_profile_out` | use a new directory for a logically different analysis |
 
 The complete data flow is:
@@ -106,7 +106,7 @@ raw SILVA + UNITE FASTA
 scripts/build_ref_files.py
           |
           +--> refs/*.shortid.fasta
-          +--> refs/*.l2b + refs/*.mbw
+          +--> refs/*.mmi
           +--> refs/ref_taxonomy.tsv
 
 paired clean FASTQ + data_path.tsv
@@ -124,7 +124,7 @@ git clone https://github.com/ypchan/metamarker_profile.git
 cd metamarker_profile
 
 mamba create -n metamarker_profile -c conda-forge -c bioconda \
-  python polars rich rich-argparse seqkit minibwa samtools bbmap
+  python polars rich rich-argparse seqkit minimap2 samtools bbmap
 mamba activate metamarker_profile
 
 python3 -m pip install -e .
@@ -138,7 +138,7 @@ Confirm that the main executables resolve inside the active environment:
 ```bash
 command -v metamarker_profile
 command -v bbduk.sh
-command -v minibwa
+command -v minimap2
 command -v samtools
 command -v seqkit
 ```
@@ -155,26 +155,25 @@ raw_refs/
 └── UNITE_public_all_19.02.2025.fasta.gz
 ```
 
-The [Reference database](#reference-database) section contains the SILVA download command and the UNITE instructions. Once both files are present, build processed FASTA files, the combined taxonomy table, and all minibwa indexes:
+The [Reference database](#reference-database) section contains the SILVA download command and the UNITE instructions. Once both files are present, build processed FASTA files, the combined taxonomy table, and all minimap2 indexes:
 
 ```bash
 python3 scripts/build_ref_files.py \
   --silva raw_refs/SILVA_138.2_SSURef_NR99_tax_silva.fasta.gz \
   --unite raw_refs/UNITE_public_all_19.02.2025.fasta.gz \
   --outdir refs \
-  --threads 8 \
+  --threads 1 \
   --index-jobs 1 \
   --index-threads 8
 ```
 
-The helper converts `U` to `T`, splits SILVA into prokaryotic 16S and eukaryotic 18S references, removes organellar records by default, shortens reference IDs, combines taxonomy, and builds minibwa indexes. `--index-jobs 1` is the memory-safe setting. If a previous build was interrupted, inspect `refs/logs/` and rerun with `--force` only when overwriting those partial outputs is intended.
+The helper converts `U` to `T`, splits SILVA into prokaryotic 16S and eukaryotic 18S references, removes organellar records by default, shortens reference IDs, combines taxonomy, and builds minimap2 indexes. `--index-jobs 1` is the memory-safe setting. If a previous build was interrupted, inspect `refs/logs/` and rerun with `--force` only when overwriting those partial outputs is intended.
 
 Check the resulting reference bundle before profiling samples:
 
 ```bash
 test -s refs/SILVA_138.2_SSURef_NR99_tax_silva.dna.arc_bac.shortid.fasta
-test -s refs/SILVA_138.2_SSURef_NR99_tax_silva.dna.arc_bac.shortid.fasta.l2b
-test -s refs/SILVA_138.2_SSURef_NR99_tax_silva.dna.arc_bac.shortid.fasta.mbw
+test -s refs/SILVA_138.2_SSURef_NR99_tax_silva.dna.arc_bac.shortid.fasta.mmi
 test -s refs/SILVA_138.2_SSURef_NR99_tax_silva.dna.euk.shortid.fasta
 test -s refs/UNITE_public_all_19.02.2025.shortid.fasta
 test -s refs/ref_taxonomy.tsv
@@ -256,7 +255,7 @@ The steps run in dependency order:
 |---|---|---|---|
 | 01 `reads_count` | original R1/R2 | FASTQ files; optional `seqkit` | `reads_stat.tsv` |
 | 02 `extract` | original R1/R2 | marker reference FASTA + BBDuk | `02_marker_reads/` |
-| 03 `align` | Step 02 marker FASTQ | minibwa indexes + samtools | `03_align/<marker>/*.bam` |
+| 03 `align` | Step 02 marker FASTQ | minimap2 indexes + samtools | `03_align/<marker>/*.bam` |
 | 04 `abundance` | Step 03 BAM | `reads_stat.tsv` + `ref_taxonomy.tsv` | `all.marker_rpm.<rank>.long.tsv` and QC tables |
 
 For a long server run, preserve all task logs with `--keep-task-logs`. Otherwise successful task logs are removed and failed task logs remain under `.tmp/task_logs/`.
@@ -335,7 +334,7 @@ which metamarker_profile
 metamarker_profile --help
 ```
 
-The Python package install covers Python dependencies. External tools `bbduk.sh`, `minibwa`, and `samtools`, plus optional `seqkit`, still need to be available in `PATH`.
+The Python package install covers Python dependencies. External tools `bbduk.sh`, `minimap2`, and `samtools`, plus optional `seqkit`, still need to be available in `PATH`.
 
 ### 4. Syntax check
 
@@ -374,7 +373,7 @@ git pull --ff-only
 python3 -m compileall metamarker_profile
 ```
 
-Runs created by the former minimap2-based Step 03, or by the earlier minibwa/PAF implementation, lack the current `aligner=minibwa` plus `format=bam` checkpoint. When a resumed run includes Step 03, the pipeline automatically regenerates those alignments as BAM before abundance calculation. An abundance-only run requires existing BAM files; include `align` in `--steps` when migrating an older output directory. Use `--force` when you also want to regenerate the other completed steps.
+The aligner is now minimap2 with `.mmi` indexes. The options are `--minimap2-threads`, `--minimap2-max-threads`, `--minimap2-preset sr`, and `--minimap2-N`; old minibwa options and indexes are incompatible. Existing minibwa BAM checkpoints are not reused for alignment. A run including `align` recomputes abundance even when an old abundance table exists. Use a fresh output directory when changing the reference library: the extraction stage must also use the new FASTA, and existing extraction checkpoints do not fingerprint references.
 
 ---
 
@@ -388,7 +387,7 @@ Runs created by the former minimap2-based Step 03, or by the earlier minibwa/PAF
 | `polars` | Step 04 | best-hit abundance aggregation |
 | `rich`, `rich-argparse` | CLI | help text, progress display, structured logging |
 | `bbduk.sh` | Step 02 | marker candidate-read extraction |
-| [`minibwa`](https://github.com/lh3/minibwa) | Step 03 | short-read alignment to marker reference indexes |
+| [`minimap2`](https://github.com/lh3/minimap2) | Step 03 | short-read alignment to marker reference indexes |
 | [`samtools`](https://www.htslib.org/doc/samtools-view.html) | Steps 03–04 | stream SAM into compressed BAM and decode BAM records |
 
 `seqkit` is optional. With `--read-count-method auto`, the pipeline uses `seqkit` when available and falls back to native Python FASTQ counting if `seqkit` is unavailable or does not return complete counts for both mates.
@@ -407,7 +406,7 @@ Runs created by the former minimap2-based Step 03, or by the earlier minibwa/PAF
 
 ```bash
 mamba create -n metamarker_profile -c conda-forge -c bioconda \
-  python polars rich rich-argparse seqkit minibwa minimap2 miniasm samtools bbmap \
+  python polars rich rich-argparse seqkit minimap2 miniasm samtools bbmap \
   r-base r-ggplot2 r-vegan r-igraph
 
 mamba activate metamarker_profile
@@ -417,7 +416,7 @@ mamba activate metamarker_profile
 
 ## Reference database
 
-`metamarker_profile` expects a compact reference directory containing processed FASTA files, minibwa indexes, and a combined taxonomy table.
+`metamarker_profile` expects a compact reference directory containing processed FASTA files, minimap2 indexes, and a combined taxonomy table.
 
 Default reference directory:
 
@@ -449,14 +448,11 @@ printf '%s\n' /path/to/refs > ~/.config/metamarker_profile/ref_dir
 ```text
 refs/
 ├── SILVA_138.2_SSURef_NR99_tax_silva.dna.arc_bac.shortid.fasta
-├── SILVA_138.2_SSURef_NR99_tax_silva.dna.arc_bac.shortid.fasta.l2b
-├── SILVA_138.2_SSURef_NR99_tax_silva.dna.arc_bac.shortid.fasta.mbw
+├── SILVA_138.2_SSURef_NR99_tax_silva.dna.arc_bac.shortid.fasta.mmi
 ├── SILVA_138.2_SSURef_NR99_tax_silva.dna.euk.shortid.fasta
-├── SILVA_138.2_SSURef_NR99_tax_silva.dna.euk.shortid.fasta.l2b
-├── SILVA_138.2_SSURef_NR99_tax_silva.dna.euk.shortid.fasta.mbw
+├── SILVA_138.2_SSURef_NR99_tax_silva.dna.euk.shortid.fasta.mmi
 ├── UNITE_public_all_19.02.2025.shortid.fasta
-├── UNITE_public_all_19.02.2025.shortid.fasta.l2b
-├── UNITE_public_all_19.02.2025.shortid.fasta.mbw
+├── UNITE_public_all_19.02.2025.shortid.fasta.mmi
 └── ref_taxonomy.tsv
 ```
 
@@ -535,7 +531,7 @@ python3 scripts/build_ref_files.py \
   --silva raw_refs/SILVA_138.2_SSURef_NR99_tax_silva.fasta.gz \
   --unite raw_refs/UNITE_public_all_19.02.2025.fasta.gz \
   --outdir refs \
-  --threads 8 \
+  --threads 1 \
   --index-jobs 1 \
   --index-threads 8
 ```
@@ -549,7 +545,8 @@ This single command performs all reference preparation steps:
 5. writes an ITS FASTA from UNITE;
 6. replaces long FASTA headers with unique short reference IDs;
 7. writes per-database taxonomy tables and `refs/ref_taxonomy.tsv`;
-8. builds `.l2b` and `.mbw` minibwa index components for every processed FASTA.
+8. filters prokaryotic 16S references by domain-specific length and dereplicates exact full-length sequences within each source/marker;
+9. writes member mappings and classification-conflict summaries, synchronizes the FASTA and taxonomy, and builds `.mmi` indexes using the `sr` preset.
 
 Reference processing logs are written under `refs/logs/`. Existing outputs are never overwritten unless `--force` is passed. Useful variations are:
 
@@ -582,19 +579,168 @@ cut -f2 refs/ref_taxonomy.tsv | tail -n +2 | sort | uniq -c
 
 The count summary should contain the markers supplied by the raw inputs: SILVA normally contributes `16S` and `18S`, and UNITE contributes `ITS`.
 
-### Build minibwa indexes manually
+### Choose SILVA or GTDB R232 independently
 
-The helper above already builds indexes by default. Use the manual commands below only when the processed `.shortid.fasta` files exist but their index files do not. Minibwa uses an index prefix backed by two files, `<prefix>.l2b` and `<prefix>.mbw`; the default prefix is the processed FASTA path itself.
+SILVA and GTDB R232 are separate SSU reference choices, with independent FASTAs, indexes, taxonomies, and profiling outputs. They are never concatenated. Build one SSU source per reference directory; `--silva` and `--gtdb-ssu` cannot be used together. ITS continues to use the existing UNITE release with either choice.
+
+GTDB inputs are official SSU FASTA files with seven rank-prefixed taxa in each header. Obtain the bacterial and archaeal representative files from the [GTDB R232.0 release](https://data.gtdb.ecogenomic.org/releases/release232/232.0/genomic_files_reps/):
 
 ```bash
-REF_DIR="refs"
-
-minibwa index -t 8 "$REF_DIR/SILVA_138.2_SSURef_NR99_tax_silva.dna.arc_bac.shortid.fasta"
-minibwa index -t 8 "$REF_DIR/SILVA_138.2_SSURef_NR99_tax_silva.dna.euk.shortid.fasta"
-minibwa index -t 8 "$REF_DIR/UNITE_public_all_19.02.2025.shortid.fasta"
+mkdir -p raw_refs
+curl -fL https://data.gtdb.ecogenomic.org/releases/release232/232.0/genomic_files_reps/bac120_ssu_reps_r232.fna.gz -o raw_refs/bac120_ssu_reps_r232.fna.gz
+curl -fL https://data.gtdb.ecogenomic.org/releases/release232/232.0/genomic_files_reps/ar53_ssu_reps_r232.fna.gz -o raw_refs/ar53_ssu_reps_r232.fna.gz
 ```
 
-Use `--index-jobs` for concurrent FASTA indexes, `--index-threads` for minibwa threads per index, or `--skip-index` to create only FASTA/taxonomy files. Index construction can use substantial memory, so keep `--index-jobs 1` when memory is limited.
+Check downloads against the release's [MD5SUM.txt](https://data.gtdb.ecogenomic.org/releases/release232/232.0/MD5SUM.txt). The builder records local SHA256 values for reproducibility; a filename containing `r232` alone does not authenticate a release.
+
+#### GTDB-only 16S reference (no SILVA or UNITE required)
+
+After downloading the two GTDB R232 SSU files above, run from the repository root:
+
+```bash
+python scripts/build_ref_files.py \
+  --gtdb-ssu raw_refs/bac120_ssu_reps_r232.fna.gz \
+  --gtdb-ssu raw_refs/ar53_ssu_reps_r232.fna.gz \
+  --outdir refs_gtdb232_16s \
+  --min-length-archaea 900 \
+  --min-length-bacteria 1200 \
+  --threads 1 \
+  --index-jobs 1 \
+  --index-threads 8
+```
+
+This builds only a GTDB-derived 16S reference, containing bacterial and archaeal SSU sequences. It applies the inclusive length cutoffs and NR100 processing described below, writes taxonomy and QC tables, and builds the minimap2 index. To use just one GTDB domain, supply only its corresponding `--gtdb-ssu` argument.
+
+Main outputs:
+
+```text
+refs_gtdb232_16s/
+├── GTDB_r232.16S.shortid.fasta
+├── GTDB_r232.16S.shortid.fasta.mmi
+├── GTDB_r232.taxonomy.tsv
+├── GTDB_r232.sequence_sources.tsv
+├── ref_taxonomy.tsv
+├── reference_sources.tsv
+├── GTDB_r232.16S.shortid.fasta.length_qc.tsv
+├── GTDB_r232.16S.shortid.fasta.excluded.tsv
+├── GTDB_r232.16S.shortid.fasta.nr100_members.tsv
+├── GTDB_r232.16S.shortid.fasta.nr100_groups.tsv
+├── GTDB_r232.16S.shortid.fasta.nr100_rank_summary.tsv
+└── logs/
+```
+
+Profile only 16S against that bundle:
+
+```bash
+metamarker_profile \
+  --input data_path.tsv \
+  --outdir profile_gtdb232_16s \
+  --ref-dir refs_gtdb232_16s \
+  --ref-16s refs_gtdb232_16s/GTDB_r232.16S.shortid.fasta \
+  --markers 16S \
+  --rank genus \
+  --jobs 4 \
+  --threads-per-sample 8
+```
+
+Both `--markers 16S` and the explicit GTDB `--ref-16s` path matter: the pipeline otherwise defaults to `16S,ITS` and a SILVA 16S filename. The matching `.mmi` and `ref_taxonomy.tsv` are resolved automatically from the paths above. This example requires no ITS or 18S references.
+
+#### Optional bundles including UNITE ITS
+
+For analyses that also include ITS, build the SILVA bundle and the GTDB bundle independently (choose either, or run both for separate analyses):
+
+```bash
+python scripts/build_ref_files.py \
+  --silva raw_refs/SILVA_138.2_SSURef_NR99_tax_silva.fasta.gz \
+  --unite raw_refs/UNITE_public_all_19.02.2025.fasta.gz \
+  --outdir refs_silva --threads 1 --index-jobs 1 --index-threads 8
+
+python scripts/build_ref_files.py \
+  --gtdb-ssu raw_refs/bac120_ssu_reps_r232.fna.gz \
+  --gtdb-ssu raw_refs/ar53_ssu_reps_r232.fna.gz \
+  --unite raw_refs/UNITE_public_all_19.02.2025.fasta.gz \
+  --outdir refs_gtdb232 --threads 1 --index-jobs 1 --index-threads 8
+
+metamarker_profile --input data_path.tsv --outdir profile_silva \
+  --ref-dir refs_silva \
+  --markers 16S,ITS --rank genus --jobs 4 --threads-per-sample 8
+
+metamarker_profile --input data_path.tsv --outdir profile_gtdb232 \
+  --ref-dir refs_gtdb232 \
+  --ref-16s refs_gtdb232/GTDB_r232.16S.shortid.fasta \
+  --markers 16S,ITS --rank genus --jobs 4 --threads-per-sample 8
+```
+
+For GTDB, `--ref-16s` selects only the GTDB FASTA for extraction and its `.mmi` for alignment. The default 16S filename remains SILVA for existing users. The GTDB bundle contains `GTDB_r232.16S.shortid.fasta[.mmi]`, `GTDB_r232.taxonomy.tsv`, `GTDB_r232.sequence_sources.tsv`, and `reference_sources.tsv`. Each bundle's `ref_taxonomy.tsv` covers its selected SSU source and optional UNITE ITS; it does not mix SILVA and GTDB SSU taxonomy. SILVA-derived 18S is available in the SILVA bundle; the GTDB bundle provides 16S only, plus ITS when UNITE is supplied.
+
+GTDB bacterial and archaeal SSU inputs belong to the same GTDB R232 source and are written to its 16S FASTA. IDs receive a `GTDB_R232_` prefix. Header annotations after the taxonomy are excluded from species names. Empty, malformed, or non-prokaryotic GTDB entries fail the build. Archaeal 16S references shorter than 900 bp and bacterial 16S references shorter than 1,200 bp are removed before NR100 dereplication. Exact duplicate sequences receive shared-prefix taxonomy; all original member annotations are retained in audit tables. Different surviving reference sequences can still tie during short-read alignment; those ties retain the existing deterministic best-hit rule. The [GTDB file descriptions](https://data.gtdb.ecogenomic.org/releases/release232/232.0/FILE_DESCRIPTIONS.txt) describe representative SSU selection and its QC limitations.
+
+### Reference length filtering, NR100, and taxonomy conflicts
+
+The reference builder now performs these steps automatically before indexing:
+
+1. Apply existing source parsing and organelle filtering, then normalize sequence case and convert U to T.
+2. Retain **Archaea 16S >=900 bp** and **Bacteria 16S >=1200 bp**. These inclusive thresholds apply to both SILVA and GTDB. Override with `--min-length-archaea` and `--min-length-bacteria` (positive integers, bp). No new length cutoff is imposed on 18S or ITS. Length counts normalized FASTA symbols, including ambiguity symbols; this is not a complete SILVA alignment-quality or chimera screen.
+3. Group only exact, equal-length sequences within one source/marker FASTA. Reverse complements are equivalent; ambiguity symbols are literal (`N` is not a wildcard). Partial matches and identical prefixes are not merged. SILVA and GTDB remain separate.
+4. Write one canonical-strand sequence per group, using its first input member's ID. This ID identifies the sequence; it does **not** select that member's taxonomy. For duplicate groups, retain the common taxonomy prefix and set the first differing or missing rank and all lower ranks to `Unclassified`. Singleton annotations are preserved. For example, different species in the same genus retain that genus; different genera in the same family retain that family. Missing labels are reported separately from disagreement between known labels.
+5. Rewrite each processed taxonomy and `ref_taxonomy.tsv` to match the surviving FASTA IDs exactly. Build indexes from these filtered NR100 FASTAs.
+
+The raw downloads are unchanged. `GTDB_r232.sequence_sources.tsv` records imported GTDB IDs, including those later filtered or collapsed; join it to the following QC tables to trace their final status. Source summaries report final NR100 sequence counts; length-QC inputs are records reaching the length stage after source parsing/organelle filtering.
+
+Each processed `NAME.shortid.fasta` has these companion files:
+
+| File suffix appended to FASTA filename | Contents |
+|---|---|
+| `.length_qc.tsv` | Input, retained, removed counts and retention fraction per marker/domain/phylum, with minimum length |
+| `.excluded.tsv` | Removed reference IDs, taxonomy group, measured length, cutoff and reason |
+| `.nr100_members.tsv` | Every length-passing original ID, output reference ID, strand relative to output, and original taxonomy |
+| `.nr100_groups.tsv` | One row per NR100 group: length, member count, conflicting ranks, first conflict, missing ranks and output taxonomy |
+| `.nr100_rank_summary.tsv` | Per-rank conflict/missing counts, with total unique groups, duplicate groups, retained input records and total conflicting groups |
+
+`label_conflict_groups` counts differing known labels at that rank and may overlap across ranks. `first_conflict_groups` counts only the highest-rank disagreement per group. `lineage_conflict_groups` includes groups whose ancestry already conflicts at a higher rank. Missing annotations have their own counter and are not counted as conflicting known names. The total/duplicate-group columns supply explicit denominators; do not interpret the fraction of duplicate groups with conflicts as a fraction of all references.
+
+These reports audit the supplied **parsed labels**. In particular, the existing SILVA header parser uses positional rank mapping; unranked or irregular SILVA paths need validation against official rank metadata before interpreting a rank-conflict report as taxonomic ground truth. NR100 of a SILVA NR99 download audits that input subset only. NR100 shared-prefix labels do not resolve short-read ambiguity between different reference sequences, and the existing read-level ambiguity counters are not a measure of NR100 conflicts.
+
+QC uses a temporary SQLite sequence index under the output directory with a 32 MiB SQLite page cache; sequence/index disk use grows with reference input size, while Python still retains taxonomy metadata. Temporary files are removed on normal completion or handled exceptions. A hard interruption can leave temporary directories and partial build outputs; restart in a new directory or use `--force` only when replacement is intended. An empty filtered FASTA has header-only taxonomy/reports and receives no index; profiling that marker will fail dependency checks rather than use an unrelated reference.
+
+### Updated profiling defaults
+
+The main command now defaults to **`--rank genus`** and **query coverage >=0.80** for 16S, 18S and ITS. Identity remains 0.97/0.97/0.95; minimum aligned length remains 80 bp; MAPQ remains 0. The lineage-read extraction helper uses saved run thresholds, falling back to the new 0.80 coverage defaults only when settings are absent.
+
+For data confirmed to be predominantly PE150, optionally request a 100 bp minimum alignment:
+
+```bash
+metamarker_profile --input data_path.tsv --outdir profile_silva_qc \
+  --ref-dir refs_silva --markers 16S,ITS \
+  --min-aln-len-16s 100 --min-aln-len-its 100
+```
+
+At 150 bp read length, the 0.80 coverage requirement already demands at least 120 aligned query bases. The optional 100 bp threshold mainly changes handling of shorter trimmed reads; it is not a claim of species-level accuracy. The 16S reference-length defaults follow the [SILVA reference criteria](https://doi.org/10.1093/nar/gks1219); query coverage is a workflow setting rather than a universal taxonomic boundary.
+
+**Migration:** rebuild reference bundles in new directories to apply length filtering and NR100. Run profiling in new output directories so extraction and alignment use the new FASTA/index. Do not combine old BAM reference IDs with a newly dereplicated taxonomy. If only changing read filters with the same reference bundle, rerun `--steps abundance --force` to bypass existing abundance outputs.
+
+### Performance and resource management
+
+- FASTA preparation defaults to one process, eliminating one Future per sequence and per-record progress updates. `--threads N` retains its option name but now selects N preparation processes with ordered, bounded batches; `--batch-size` defaults to 5000. Increase processes only after measuring your files, since serialization and startup can outweigh the gain.
+- Abundance uses the existing Polars engine. Repeated taxonomy/length combinations are aggregated before constructing all rank lineages; integer read counts and weighted lengths preserve the RPM/RPKM formulas.
+- CIGAR metrics have a bounded 65,536-entry cache. Workflow queues hold at most twice the active worker count.
+- Alignment concurrency reserves two additional CPU slots per task for streaming/I/O and BAM conversion; abundance reserves one for SAM decoding. These are scheduling estimates, not OS-enforced limits. A single task still runs if the requested total is smaller than its estimate. BBDuk heap usage can reach `jobs × --bbmap-mem`; choose jobs to fit RAM. Each abundance process retains its own taxonomy and best-hit dictionaries.
+- The builder scans reference bases before indexing to prevent a multi-part `.mmi` and hashes source files for provenance. These extra sequential reads are intentional. Use `--index-jobs 1` to limit peak RAM.
+
+Regression checks: `python -m unittest discover -s tests -v`. Benchmarks must distinguish abundance-only aggregation from end-to-end FASTQ processing; timings depend on storage, reference redundancy, and worker counts.
+
+### Build minimap2 indexes manually
+
+The helper builds `.fasta.mmi` indexes with the `sr` preset. Use the helper for large references: it sizes `-I` above the total reference bases to produce a single-part index. Index construction holds the selected reference in memory. Manual commands for references below 8 billion bases:
+
+```bash
+REF_DIR=refs
+minimap2 -x sr -I 8G -t 8 -d "$REF_DIR/SILVA_138.2_SSURef_NR99_tax_silva.dna.arc_bac.shortid.fasta.mmi" "$REF_DIR/SILVA_138.2_SSURef_NR99_tax_silva.dna.arc_bac.shortid.fasta"
+minimap2 -x sr -I 8G -t 8 -d "$REF_DIR/SILVA_138.2_SSURef_NR99_tax_silva.dna.euk.shortid.fasta.mmi" "$REF_DIR/SILVA_138.2_SSURef_NR99_tax_silva.dna.euk.shortid.fasta"
+minimap2 -x sr -I 8G -t 8 -d "$REF_DIR/UNITE_public_all_19.02.2025.shortid.fasta.mmi" "$REF_DIR/UNITE_public_all_19.02.2025.shortid.fasta"
+```
+
+Use `--index-jobs` for concurrent FASTA indexes, `--index-threads` for minimap2 threads per index, or `--skip-index` to create only FASTA/taxonomy files. Index construction can use substantial memory, so keep `--index-jobs 1` when memory is limited.
 
 ### Combined taxonomy format
 
@@ -710,7 +856,7 @@ Selected steps do not automatically create missing upstream files. Use this prer
 |---|---|
 | `reads_count` | original R1/R2 FASTQ only |
 | `extract` | original R1/R2 FASTQ and selected reference FASTA |
-| `align` | `02_marker_reads/<marker>/<sample>.<marker>.R1.fq.gz` and `.R2.fq.gz`, plus the selected minibwa index |
+| `align` | `02_marker_reads/<marker>/<sample>.<marker>.R1.fq.gz` and `.R2.fq.gz`, plus the selected minimap2 index |
 | `abundance` | `reads_stat.tsv`, every selected `03_align/<marker>/<sample>.<marker>.bam`, and `ref_taxonomy.tsv` |
 
 Always repeat `--input`, `--outdir`, `--ref-dir`, and `--markers` when splitting a run into multiple commands. Repeat any non-default thresholds as well. The program writes the current invocation to `run_config.tsv`; it does not automatically reuse every option from an older invocation.
@@ -724,7 +870,7 @@ Resume is enabled by default. Reissuing the same complete command skips complete
 | run stopped unexpectedly | rerun the identical command; do not add `--force` initially |
 | FASTQ paths or read files changed | rerun `--steps reads_count,extract,align,abundance --force` |
 | BBDuk extraction settings changed | rerun `--steps extract,align,abundance --force` |
-| minibwa settings or indexes changed | rerun `--steps align,abundance --force` |
+| minimap2 settings or indexes changed | rerun `--steps align,abundance --force` |
 | identity, alignment-length, qcov, MAPQ, or rank changed | rerun `--steps abundance --force` using existing `reads_stat.tsv` and BAM files |
 | only add the 18S marker to a completed 16S/ITS run | first run `--markers 16S,18S,ITS --steps extract,align` without `--force` so existing marker tasks resume; then run `--markers 16S,18S,ITS --steps abundance --force` |
 | old output contains minimap2/PAF alignments | include `align` to create current BAM outputs; abundance-only cannot consume old PAF files |
@@ -796,7 +942,7 @@ Output:
 
 ### Step 03 — align marker reads
 
-Uses one `minibwa` process per sample-marker task and pipes its SAM output directly into `samtools view -b`, producing a compressed BAM without writing an intermediate SAM file. The independently extracted R1 and R2 reads are normalized to `/1` and `/2`, concatenated into one stdin stream, and mapped as independent reads.
+Uses one `minimap2` process per sample-marker task and pipes its SAM output directly into `samtools view -b`, producing a compressed BAM without writing an intermediate SAM file. The independently extracted R1 and R2 reads are normalized to `/1` and `/2`, concatenated into one stdin stream, and mapped as independent reads.
 
 R1 and R2 are handled as follows:
 
@@ -805,7 +951,7 @@ raw R1 --BBDuk independently--> marker R1 --label query /1--\
                                                                +--> one FASTQ stdin stream
 raw R2 --BBDuk independently--> marker R2 --label query /2--/             |
                                                                             v
-                                         minibwa map -u -P -x sr -N 10 --outn=10 INDEX -
+                                         minimap2 -a -x sr --frag=no --secondary=yes --sam-hit-only -N 10 INDEX.mmi -
                                                                             |
                                                                      SAM stream
                                                                             |
@@ -818,11 +964,11 @@ raw R2 --BBDuk independently--> marker R2 --label query /2--/             |
                                                                  R1/R2 pair arbitration
 ```
 
-The `-P` option disables pairing and mate rescue, which is necessary because BBDuk extracts each mate independently and the two candidate files can differ in length and order. The abundance step therefore does not use insert size or mate-coordinate evidence. `-N` controls how many secondary alignments minibwa retains internally, while `--outn` emits those retained secondary hits for taxonomy assignment. `-u` suppresses unmapped records. The workflow does not align the 5' and 3' portions of a read separately.
+`--frag=no` keeps the labeled mates independent because extracted files may differ in length or order. `--secondary=yes` overrides the `sr` preset's secondary-output setting; `-N` limits secondary hits to 10 by default. `--sam-hit-only` suppresses unmapped records. Pair arbitration remains downstream. Switching aligners can change mappings even with unchanged identity/coverage filters; old and new biological results are not guaranteed identical. See the [minimap2 manual](https://lh3.github.io/minimap2/minimap2.html).
 
 The BAM is intentionally not coordinate-sorted or indexed: Step 04 only needs one sequential scan. This avoids the additional memory, temporary disk, and CPU cost of sorting. BAM compression reduces alignment-file disk usage, while the streaming parser is what reduces peak parsing memory: it retains only the current best alignment for each read mate instead of loading every secondary alignment into Polars.
 
-Minibwa performs a local alignment of each complete read. Unaligned sequence may remain at either end:
+Minimap2 performs a local alignment of each complete read. Unaligned sequence may remain at either end:
 
 ```text
 query: 5' [unaligned end] [------ aligned block ------] [unaligned end] 3'
@@ -830,16 +976,16 @@ query: 5' [unaligned end] [------ aligned block ------] [unaligned end] 3'
           <------------- query_len; qcov uses aligned query span ------------->
 ```
 
-The abundance step reconstructs the same metrics from the BAM CIGAR and `NM` edit-distance tag. Query coverage is the query-consuming aligned CIGAR span (`M/I/=/X`) divided by the complete query length, including clipped bases. Alignment length uses `M/I/D/N/=/X`, matching bases are `aln_len - NM`, and identity is `matches / aln_len`. The default `qcov >= 0.60` permits up to 40% of the query to fall outside the aligned span, provided the alignment also passes the minimum identity and 80 bp alignment-length thresholds.
+The abundance step reconstructs the same metrics from the BAM CIGAR and `NM` edit-distance tag. Query coverage is the query-consuming aligned CIGAR span (`M/I/=/X`) divided by the complete query length, including clipped bases. Alignment length uses `M/I/D/N/=/X`, matching bases are `aln_len - NM`, and identity is `matches / aln_len`. The default `qcov >= 0.80` permits up to 20% of the query to fall outside the aligned span, provided the alignment also passes the minimum identity and 80 bp alignment-length thresholds.
 
 There is no explicit requirement that an alignment touch either end of the query or reference. The parser applies no target-coverage threshold, so a qualifying local hit at a reference end is retained like any other hit.
 
 | Option | Default | Meaning |
 |---|---:|---|
-| `--minibwa-preset` | `sr` | minibwa preset: `sr`, `lr`, or `adap` |
-| `--minibwa-N` | `10` | retain and output up to N secondary alignments |
-| `--minibwa-threads` | `auto` | minibwa threads per sample |
-| `--minibwa-max-threads` | `12` | cap for minibwa threads |
+| `--minimap2-preset` | `sr` | short-read preset `sr` (must match the index) |
+| `--minimap2-N` | `10` | retain and output up to N secondary alignments |
+| `--minimap2-threads` | `auto` | minimap2 threads per sample |
+| `--minimap2-max-threads` | `12` | cap for minimap2 threads |
 
 Output:
 
@@ -857,9 +1003,9 @@ Streams BAM records through `samtools view -h`, filters alignments, retains one 
 |---|---:|---:|---:|---|
 | `--min-identity-*` | `0.97` | `0.97` | `0.95` | minimum alignment identity |
 | `--min-aln-len-*` | `80` | `80` | `80` | minimum aligned length |
-| `--min-qcov-*` | `0.60` | `0.60` | `0.60` | minimum query coverage |
+| `--min-qcov-*` | `0.80` | `0.80` | `0.80` | minimum query coverage |
 | `--min-mapq` | colspan | colspan | `0` | minimum MAPQ |
-| `--rank` | colspan | colspan | `species` | `domain,phylum,class,order,family,genus,species,all` |
+| `--rank` | colspan | colspan | `genus` | `domain,phylum,class,order,family,genus,species,all` |
 
 Best-hit assignment order:
 
@@ -962,7 +1108,7 @@ For each selected sample-marker BAM, the script:
 
 1. Skips unmapped records, targets absent from the taxonomy table, and targets belonging to a different marker; structurally invalid BAM/SAM data is reported as an error.
 2. Reconstructs `identity`, alignment length, and query coverage from CIGAR plus the `NM` tag, using the same formulas as Step 04.
-3. Applies `min_identity`, `min_aln_len`, `min_qcov`, and `min_mapq` from `OUTDIR/run_config.tsv`. Missing settings fall back to the main workflow defaults: identity `0.97/0.97/0.95`, alignment length `80/80/80`, qcov `0.60/0.60/0.60` for 16S/18S/ITS, and MAPQ `0`.
+3. Applies `min_identity`, `min_aln_len`, `min_qcov`, and `min_mapq` from `OUTDIR/run_config.tsv`. Missing settings fall back to the main workflow defaults: identity `0.97/0.97/0.95`, alignment length `80/80/80`, qcov `0.80/0.80/0.80` for 16S/18S/ITS, and MAPQ `0`.
 4. Keeps one best hit for each pair ID and mate, ordered by identity, aligned length, matching bases, MAPQ, qcov, target length, and finally lexical target ID.
 5. Applies the requested lineage selection mode.
 
@@ -1319,7 +1465,7 @@ Miniasm is explicitly an OLC-based de novo assembler that consumes all-vs-all ma
 | `--outdir DIR` | `metamarker_profile_out` | output directory |
 | `--steps LIST` | `all` | `reads_count,extract,align,abundance` or `all` |
 | `--markers LIST` | `16S,ITS` | marker set: `16S`, `18S`, `ITS` |
-| `--rank RANK` | `species` | output taxonomy rank or `all` |
+| `--rank RANK` | `genus` | output taxonomy rank or `all` |
 
 ### Parallelism and HPC resources
 
@@ -1331,8 +1477,8 @@ Miniasm is explicitly an OLC-based de novo assembler that consumes all-vs-all ma
 | `--seqkit-max-threads INT` | `4` | cap for seqkit threads |
 | `--bbduk-threads INT\|auto` | `auto` | BBDuk threads per sample |
 | `--bbduk-max-threads INT` | `12` | cap for BBDuk threads |
-| `--minibwa-threads INT\|auto` | `auto` | minibwa threads per sample |
-| `--minibwa-max-threads INT` | `12` | cap for minibwa threads |
+| `--minimap2-threads INT\|auto` | `auto` | minimap2 threads per sample |
+| `--minimap2-max-threads INT` | `12` | cap for minimap2 threads |
 | `--bbmap-mem STR` | `64G` | BBDuk Java heap |
 
 Thread scheduling:
@@ -1356,7 +1502,7 @@ metamarker_profile \
   --bbmap-mem 80G
 ```
 
-With this example, seqkit uses up to 4 threads, while BBDuk/minibwa use up to 10 threads. If `--threads-per-sample 24` is used, BBDuk/minibwa are capped at 12; increase `--jobs` explicitly to run more workflow tasks at the same time.
+With this example, seqkit uses up to 4 threads, while BBDuk/minimap2 use up to 10 threads. If `--threads-per-sample 24` is used, BBDuk/minimap2 are capped at 12; increase `--jobs` explicitly to run more workflow tasks at the same time.
 
 ### Resume, overwrite, and logs
 
@@ -1435,9 +1581,9 @@ mean_target_length_bp
 ```
 
 `lineage` is the complete taxonomy path through the requested `rank`, formatted with rank prefixes.
-The default `--rank species` writes seven ranks:
+Explicit `--rank species` writes seven ranks:
 `d__<domain>;p__<phylum>;c__<class>;o__<order>;f__<family>;g__<genus>;s__<species>`.
-For `--rank genus`, `lineage` writes six ranks and omits species:
+By default, `--rank genus` writes six ranks and omits species:
 `d__<domain>;p__<phylum>;c__<class>;o__<order>;f__<family>;g__<genus>`.
 `euk_group` is reported separately and is not embedded in `lineage`.
 `rank_lineage` is the short value at the requested `rank`. Taxonomy values with empty rank fields are reported as `unidentified`; missing domains are reported as `NA`.

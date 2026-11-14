@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 import subprocess
 import tempfile
 from pathlib import Path
@@ -18,8 +19,9 @@ SECOND_MATE = 0x80
 
 def normalize_read_id(query_id: str) -> str:
     name = query_id.strip().split()[0]
-    name = re.sub(r"^R[12]::", "", name)
-    return re.sub(r"/[12]$", "", name)
+    if name.startswith(("R1::", "R2::")):
+        name = name[4:]
+    return name[:-2] if name.endswith(("/1", "/2")) else name
 
 
 def mate_from_sam(query_id: str, flag: int) -> str:
@@ -34,6 +36,7 @@ def mate_from_sam(query_id: str, flag: int) -> str:
     return "unknown"
 
 
+@lru_cache(maxsize=65536)
 def cigar_metrics(cigar: str) -> Tuple[int, int, int]:
     """Return query length, aligned query span, and alignment block length."""
     if not cigar or cigar == "*":

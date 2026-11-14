@@ -6,21 +6,26 @@ This script prepares reference files for metamarker profiling workflows:
   * SILVA SSURef -> DNA FASTA split into arc/bac 16S and eukaryotic 18S
   * UNITE ITS    -> short-id ITS FASTA
   * taxonomy TSV -> ref_id, marker, domain, euk_group, phylum, class, order, family, genus, species
-  * minibwa indexes, optionally built in parallel
+  * minimap2 indexes, optionally built in parallel
 
 Features:
 
   * Rich progress bars and colored logs
   * grouped, readable command-line help
   * timestamped log file
-  * threaded record preparation
-  * parallel minibwa index building
+  * batched process-based record preparation
+  * parallel minimap2 index building
   * explicit organelle filtering summary
 """
 
 from __future__ import annotations
 
 import argparse
+import csv
+import sqlite3
+import tempfile
+from collections import Counter
+import hashlib
 import gzip
 import logging
 import os
@@ -29,7 +34,9 @@ import shutil
 import subprocess
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
+from contextlib import nullcontext
+from multiprocessing import get_context
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Iterator, TextIO, NoReturn
@@ -218,17 +225,22 @@ class IdRegistry:
     def __init__(self) -> None:
         self._counts: dict[str, int] = {}
         self.duplicate_count = 0
+        self._used: set[str] = set()
 
     def unique(self, raw_id: str) -> str:
         base = sanitize_ref_id(raw_id)
         if not base:
             base = "ref"
         n = self._counts.get(base, 0) + 1
+        candidate = base if n == 1 else f"{base}_{n}"
+        while candidate in self._used:
+            n += 1
+            candidate = f"{base}_{n}"
         self._counts[base] = n
-        if n == 1:
-            return base
-        self.duplicate_count += 1
-        return f"{base}_{n}"
+        self._used.add(candidate)
+        self.duplicate_count += int(candidate != base)
+        return candidate
+
 
 
 class PlainProgress:
@@ -455,7 +467,7 @@ def expected_output_paths(args: argparse.Namespace) -> list[Path]:
         ])
         if not args.skip_index:
             for fasta in silva_fastas:
-                paths.extend([Path(f"{fasta}.l2b"), Path(f"{fasta}.mbw")])
+                paths.extend([Path(f"{fasta}.mmi")])
 
     if args.unite:
         base = strip_fasta_suffix(args.unite)
@@ -465,11 +477,19 @@ def expected_output_paths(args: argparse.Namespace) -> list[Path]:
             outdir / f"{base}.taxonomy.tsv",
         ])
         if not args.skip_index:
-            paths.extend([Path(f"{unite_fasta}.l2b"), Path(f"{unite_fasta}.mbw")])
+            paths.extend([Path(f"{unite_fasta}.mmi")])
 
+    paths.append(outdir / "reference_sources.tsv")
+    if args.gtdb_ssu:
+        paths.extend(outdir / name for name in ["GTDB_r232.16S.shortid.fasta",
+                     "GTDB_r232.taxonomy.tsv", "GTDB_r232.sequence_sources.tsv"])
+        if not args.skip_index:
+            paths.append(outdir / "GTDB_r232.16S.shortid.fasta.mmi")
     if not args.skip_combined:
         paths.append(args.combined_taxonomy or (outdir / "ref_taxonomy.tsv"))
 
+    for fasta in [path for path in paths if path.name.endswith(".shortid.fasta")]:
+        paths.extend(Path(str(fasta) + "." + suffix) for suffix in QC_SUFFIXES)
     return paths
 
 
@@ -820,6 +840,14 @@ def prepare_silva_record(
     return PreparedRecord(target="skip", record=None, sequence="", skip_reason="domain")
 
 
+def prepare_unite_args(args: tuple) -> PreparedRecord:
+    return prepare_unite_record(*args)
+
+
+def prepare_silva_args(args: tuple) -> PreparedRecord:
+    return prepare_silva_record(*args)
+
+
 def write_prepared_record(
     prepared: PreparedRecord,
     fasta_handles: dict[str, TextIO],
@@ -896,28 +924,18 @@ def process_unite(
         fasta_handles = {"unite": fasta_handle}
         tax_handles = {"unite": tax_handle}
 
-        with ThreadPoolExecutor(max_workers=threads) as executor:
+        with (ProcessPoolExecutor(max_workers=threads, mp_context=get_context("spawn"))
+              if threads > 1 else nullcontext(None)) as executor:
             for batch in batched(read_fasta(fasta), batch_size):
-                futures = []
-                for header, seq in batch:
-                    ref_id = id_registry.unique(short_id_from_header(header))
-                    futures.append(
-                        executor.submit(
-                            prepare_unite_record,
-                            header,
-                            seq,
-                            ref_id,
-                            default_domain,
-                            add_sh_suffix,
-                            sh_suffix_ranks,
-                        )
-                    )
-
-                for future in futures:
-                    prepared = future.result()
+                inputs = [(header, seq, id_registry.unique(short_id_from_header(header)),
+                           default_domain, add_sh_suffix, sh_suffix_ranks) for header, seq in batch]
+                prepared_batch = (executor.map(prepare_unite_args, inputs,
+                                  chunksize=max(1, len(inputs) // (threads * 4)))
+                                  if executor else map(prepare_unite_args, inputs))
+                for prepared in prepared_batch:
                     write_prepared_record(prepared, fasta_handles, tax_handles, records, stats)
-                    stats.total_seen += 1
-                    progress.update(task_id, advance=1)
+                stats.total_seen += len(batch)
+                progress.update(task_id, advance=len(batch))
 
     stats.duplicate_ids = id_registry.duplicate_count
     stats.elapsed_sec = time.time() - start
@@ -974,27 +992,18 @@ def process_silva(
         fasta_handles = {"arc_bac": ab_fa, "euk": euk_fa}
         tax_handles = {"arc_bac": ab_tax, "euk": eu_tax}
 
-        with ThreadPoolExecutor(max_workers=threads) as executor:
+        with (ProcessPoolExecutor(max_workers=threads, mp_context=get_context("spawn"))
+              if threads > 1 else nullcontext(None)) as executor:
             for batch in batched(read_fasta(fasta), batch_size):
-                futures = []
-                for header, seq in batch:
-                    ref_id = id_registry.unique(short_id_from_header(header))
-                    futures.append(
-                        executor.submit(
-                            prepare_silva_record,
-                            header,
-                            seq,
-                            ref_id,
-                            keep_organelles,
-                            organelle_keywords,
-                        )
-                    )
-
-                for future in futures:
-                    prepared = future.result()
+                inputs = [(header, seq, id_registry.unique(short_id_from_header(header)),
+                           keep_organelles, organelle_keywords) for header, seq in batch]
+                prepared_batch = (executor.map(prepare_silva_args, inputs,
+                                  chunksize=max(1, len(inputs) // (threads * 4)))
+                                  if executor else map(prepare_silva_args, inputs))
+                for prepared in prepared_batch:
                     write_prepared_record(prepared, fasta_handles, tax_handles, records, stats)
-                    stats.total_seen += 1
-                    progress.update(task_id, advance=1)
+                stats.total_seen += len(batch)
+                progress.update(task_id, advance=len(batch))
 
     stats.duplicate_ids = id_registry.duplicate_count
     stats.elapsed_sec = time.time() - start
@@ -1007,6 +1016,238 @@ def process_silva(
     logger.info("SILVA euk FASTA: %s", euk_fasta)
     logger.info("SILVA euk taxonomy: %s", euk_tax)
     return records, [arc_bac_fasta, euk_fasta], stats
+
+
+def process_gtdb(fastas: list[Path], outdir: Path, registry: IdRegistry,
+                 force: bool, logger: logging.Logger):
+    """Import official R232 SSU FASTA with rank-prefixed header taxonomy."""
+    start = time.monotonic()
+    output = outdir / "GTDB_r232.16S.shortid.fasta"
+    taxonomy = outdir / "GTDB_r232.taxonomy.tsv"
+    provenance = outdir / "GTDB_r232.sequence_sources.tsv"
+    records = []
+    stats = ProcessStats(source="GTDB_R232", output_files=[output, taxonomy, provenance])
+    for path in stats.output_files:
+        ensure_can_write(path, force)
+    with output.open("w") as fa, taxonomy.open("w") as tax, provenance.open("w") as prov:
+        write_tax_header(tax)
+        writer = csv.writer(prov, delimiter="\t", lineterminator="\n")
+        writer.writerow(["ref_id", "source", "release", "input_path", "original_header"])
+        for fasta in fastas:
+            for header, seq in read_fasta(fasta):
+                stats.total_seen += 1
+                token, sep, description = header.partition(" ")
+                lineage = description.split(" [", 1)[0].strip()
+                parts = lineage.split(";")
+                if not sep or len(parts) != 7 or any(
+                    not value.startswith(prefix + "__")
+                    for value, prefix in zip(parts, "dpcofgs")
+                ):
+                    raise ValueError(f"Invalid GTDB rank-prefixed SSU header: {header}")
+                taxon = parse_taxonomy(token + " " + lineage)
+                if taxon.domain not in {"Bacteria", "Archaea"}:
+                    raise ValueError(f"GTDB SSU domain is not prokaryotic: {header}")
+                sequence = normalize_sequence(seq)
+                if not sequence or set(sequence) - set("ACGTRYSWKMBDHVN"):
+                    raise ValueError(f"Invalid GTDB nucleotide sequence: {token}")
+                ref_id = registry.unique("GTDB_R232_" + token)
+                record = RefTaxonomy(ref_id, "16S", taxon)
+                write_fasta_record(fa, ref_id, sequence)
+                write_tax_row(tax, record)
+                writer.writerow([ref_id, "GTDB", "232", str(fasta.resolve()), header])
+                records.append(record)
+                stats.written += 1
+                stats.arc_bac += 1
+    if not records:
+        raise ValueError("GTDB SSU input contains no sequences")
+    stats.elapsed_sec = time.monotonic() - start
+    logger.info("GTDB R232 sequences written: %d", stats.written)
+    return records, [output], stats
+
+
+def write_source_manifest(args):
+    path = args.outdir / "reference_sources.tsv"
+    ensure_can_write(path, args.force)
+    with path.open("w") as out:
+        writer = csv.writer(out, delimiter="\t", lineterminator="\n")
+        writer.writerow(["source", "release", "input_path", "sha256"])
+        sources = [("SILVA", "see_input_filename", args.silva),
+                   ("UNITE", "see_input_filename", args.unite)]
+        sources += [("GTDB", "232", p) for p in args.gtdb_ssu]
+        for source, release, input_path in sources:
+            if input_path:
+                digest = hashlib.sha256()
+                with input_path.open("rb") as inp:
+                    for chunk in iter(lambda: inp.read(8 * 1024 * 1024), b""):
+                        digest.update(chunk)
+                writer.writerow([source, release, str(input_path.resolve()), digest.hexdigest()])
+
+
+QC_SUFFIXES = ("length_qc.tsv", "excluded.tsv", "nr100_members.tsv",
+               "nr100_groups.tsv", "nr100_rank_summary.tsv")
+COMPLEMENT = str.maketrans("ACGTRYSWKMBDHVN", "TGCAYRSWMKVHDBN")
+
+
+def missing_taxon(value: str) -> bool:
+    return value.strip().lower() in {"", "na", "n/a", "unclassified", "unidentified", "unknown", "uncultured"}
+
+
+def nr100_consensus(records: list[RefTaxonomy]):
+    """Return conservative shared-prefix taxonomy and explicit disagreement ranks.
+
+    Missing annotation is reported separately from conflicting known labels.
+    Rank comparisons use the supplied taxonomy, not a new taxonomic authority.
+    """
+    columns = list(zip(*(record.taxonomy.rank_values() for record in records)))
+    conflicts = [rank for rank, values in zip(RANKS, columns)
+                 if len({v for v in values if not missing_taxon(v)}) > 1]
+    missing = [rank for rank, values in zip(RANKS, columns) if any(map(missing_taxon, values))]
+    values = {}
+    unresolved = False
+    for rank, labels in zip(RANKS, columns):
+        unresolved = unresolved or len(set(labels)) != 1 or any(map(missing_taxon, labels))
+        values[rank] = MISSING if unresolved else labels[0]
+    groups = {record.taxonomy.euk_group for record in records}
+    values["euk_group"] = next(iter(groups)) if len(groups) == 1 and not missing_taxon(values["domain"]) else NA_GROUP
+    # Singleton annotations are preserved; consensus only changes duplicate groups.
+    tax = records[0].taxonomy if len(records) == 1 else taxonomy_from_values(values)
+    return tax, conflicts, missing
+
+
+def qc_reference(fasta: Path, taxonomy_path: Path, records: list[RefTaxonomy],
+                 min_archaea: int, min_bacteria: int, logger: logging.Logger) -> list[RefTaxonomy]:
+    """Length-filter, exact-dereplicate and audit one source/marker FASTA.
+
+    SQLite stores canonical full sequences on disk, avoiding a RAM-resident
+    sequence database. No clustering by partial alignment or prefix is used.
+    Newly generated FASTA and taxonomy are replaced only after QC succeeds.
+    """
+    start = time.monotonic()
+    lookup = {r.ref_id: r for r in records}
+    if len({r.marker for r in records}) > 1:
+        raise ValueError("QC requires one marker per FASTA")
+    if len(lookup) != len(records):
+        raise ValueError(f"Duplicate reference IDs before QC: {fasta}")
+    counters = {}
+    results = []
+    rank_conflicts, first_conflicts, lineage_conflicts, missing_groups = (Counter() for _ in range(4))
+    duplicate_groups = conflict_groups = 0
+    report_paths = {suffix: Path(str(fasta) + "." + suffix) for suffix in QC_SUFFIXES}
+    with tempfile.TemporaryDirectory(prefix=".reference_qc_", dir=fasta.parent) as tmp:
+        temp = Path(tmp)
+        connection = sqlite3.connect(temp / "sequences.sqlite")
+        try:
+            connection.execute("PRAGMA cache_size=-32768")
+            connection.execute("CREATE TABLE groups (id INTEGER PRIMARY KEY, seq TEXT UNIQUE NOT NULL, representative TEXT NOT NULL)")
+            connection.execute("CREATE TABLE members (ref_id TEXT PRIMARY KEY, gid INTEGER NOT NULL, strand TEXT NOT NULL)")
+            with (temp / "excluded.tsv").open("w") as excluded:
+                writer = csv.writer(excluded, delimiter="\t", lineterminator="\n")
+                writer.writerow(["ref_id", "marker", "domain", "phylum", "length_bp", "minimum_bp", "reason"])
+                seen = set()
+                for header, seq in read_fasta(fasta):
+                    ref_id = header.split()[0]
+                    if ref_id not in lookup or ref_id in seen:
+                        raise ValueError(f"FASTA/taxonomy ID mismatch or duplicate: {ref_id}")
+                    seen.add(ref_id)
+                    record = lookup[ref_id]
+                    sequence = normalize_sequence(seq)
+                    if not sequence or set(sequence) - set("ACGTRYSWKMBDHVN"):
+                        raise ValueError(f"Empty or invalid nucleotide reference: {ref_id}")
+                    key = (record.marker, record.taxonomy.domain, record.taxonomy.phylum)
+                    counter = counters.setdefault(key, Counter())
+                    counter["input"] += 1
+                    minimum = 0
+                    if record.marker == "16S":
+                        if domain_key(record.taxonomy.domain) == "archaea":
+                            minimum = min_archaea
+                        elif domain_key(record.taxonomy.domain) == "bacteria":
+                            minimum = min_bacteria
+                    if len(sequence) < minimum:
+                        counter["removed"] += 1
+                        writer.writerow([ref_id, *key, len(sequence), minimum, "below_minimum_length"])
+                        continue
+                    counter["retained"] += 1
+                    reverse = sequence.translate(COMPLEMENT)[::-1]
+                    canonical = min(sequence, reverse)
+                    strand = "+" if canonical == sequence else "-"
+                    connection.execute("INSERT OR IGNORE INTO groups(seq,representative) VALUES (?,?)", (canonical, ref_id))
+                    gid = connection.execute("SELECT id FROM groups WHERE seq=?", (canonical,)).fetchone()[0]
+                    connection.execute("INSERT INTO members VALUES (?,?,?)", (ref_id, gid, strand))
+                    if len(seen) % 5000 == 0:
+                        connection.commit()
+                if seen != set(lookup):
+                    raise ValueError(f"Taxonomy IDs absent from FASTA: {fasta}")
+            connection.commit()
+            connection.execute("CREATE INDEX members_gid ON members(gid)")
+            with (temp / "fasta").open("w") as fa, (temp / "taxonomy").open("w") as tax, \
+                 (temp / "nr100_members.tsv").open("w") as members, (temp / "nr100_groups.tsv").open("w") as groups:
+                write_tax_header(tax)
+                mw = csv.writer(members, delimiter="\t", lineterminator="\n")
+                gw = csv.writer(groups, delimiter="\t", lineterminator="\n")
+                mw.writerow(["nr100_id", "original_ref_id", "strand_to_output", "marker", "domain", "euk_group", *RANKS[1:]])
+                gw.writerow(["nr100_id", "length_bp", "member_count", "conflict_ranks", "first_conflict_rank", "missing_ranks", *TAX_HEADER[1:]])
+                for gid, sequence, representative in connection.execute("SELECT id,seq,representative FROM groups ORDER BY id"):
+                    entries = list(connection.execute("SELECT ref_id,strand FROM members WHERE gid=? ORDER BY ref_id", (gid,)))
+                    originals = [lookup[ref_id] for ref_id, _ in entries]
+                    consensus, conflicts, missing = nr100_consensus(originals)
+                    record = RefTaxonomy(representative, originals[0].marker, consensus)
+                    results.append(record)
+                    write_fasta_record(fa, representative, sequence)
+                    write_tax_row(tax, record)
+                    for ref_id, strand in entries:
+                        mw.writerow([representative, ref_id, strand, *lookup[ref_id].row()[1:]])
+                    gw.writerow([representative, len(sequence), len(entries), ",".join(conflicts) or "NA",
+                                 conflicts[0] if conflicts else "NA", ",".join(missing) or "NA", *record.row()[1:]])
+                    duplicate_groups += len(entries) > 1
+                    conflict_groups += bool(conflicts)
+                    rank_conflicts.update(conflicts)
+                    missing_groups.update(missing)
+                    if conflicts:
+                        first_conflicts.update(conflicts[:1])
+                        lineage_conflicts.update(RANKS[RANKS.index(conflicts[0]):])
+            with (temp / "length_qc.tsv").open("w") as out:
+                writer = csv.writer(out, delimiter="\t", lineterminator="\n")
+                writer.writerow(["marker", "domain", "phylum", "minimum_bp", "input_records", "retained_records", "removed_records", "retained_fraction"])
+                for key, count in sorted(counters.items()):
+                    minimum = {"archaea": min_archaea, "bacteria": min_bacteria}.get(domain_key(key[1]), 0) if key[0] == "16S" else 0
+                    writer.writerow([*key, minimum, count["input"], count["retained"], count["removed"], count["retained"] / count["input"]])
+            with (temp / "nr100_rank_summary.tsv").open("w") as out:
+                writer = csv.writer(out, delimiter="\t", lineterminator="\n")
+                writer.writerow(["rank", "label_conflict_groups", "first_conflict_groups", "lineage_conflict_groups", "missing_annotation_groups",
+                                 "total_nr100_groups", "duplicate_nr100_groups", "retained_input_records", "conflicting_nr100_groups"])
+                for rank in RANKS:
+                    writer.writerow([rank, rank_conflicts[rank], first_conflicts[rank], lineage_conflicts[rank], missing_groups[rank],
+                                     len(results), duplicate_groups, sum(c["retained"] for c in counters.values()), conflict_groups])
+            for suffix, path in report_paths.items():
+                (temp / suffix).replace(path)
+            (temp / "fasta").replace(fasta)
+            (temp / "taxonomy").replace(taxonomy_path)
+        finally:
+            connection.close()
+    logger.info("REFERENCE_QC fasta=%s input=%d length_retained=%d nr100=%d conflict_groups=%d elapsed_sec=%.3f",
+                fasta.name, len(records), sum(c["retained"] for c in counters.values()), len(results), conflict_groups, time.monotonic()-start)
+    return results
+
+
+def qc_source(records, fastas, stats, args, logger):
+    """Synchronize every source FASTA and its taxonomy before indexing."""
+    start = time.monotonic()
+    output = []
+    for fasta in fastas:
+        if fasta.name == "GTDB_r232.16S.shortid.fasta":
+            tax_path = args.outdir / "GTDB_r232.taxonomy.tsv"
+        else:
+            tax_path = Path(str(fasta).replace(".shortid.fasta", ".taxonomy.tsv"))
+        # SILVA has one FASTA per marker, all other source inputs have one FASTA.
+        marker = ("16S" if ".arc_bac." in fasta.name else "18S") if stats.source == "SILVA" else "16S" if stats.source == "GTDB_R232" else "ITS"
+        subset = [r for r in records if r.marker == marker]
+        output.extend(qc_reference(fasta, tax_path, subset, args.min_length_archaea, args.min_length_bacteria, logger))
+    stats.elapsed_sec += time.monotonic() - start
+    stats.written = len(output)
+    stats.arc_bac = sum(r.marker == "16S" for r in output)
+    stats.euk = sum(r.marker == "18S" for r in output)
+    stats.unite = sum(r.marker == "ITS" for r in output)
+    return output
 
 
 def write_combined_taxonomy(path: Path, records: Iterable[RefTaxonomy], force: bool, logger: logging.Logger) -> int:
@@ -1022,53 +1263,61 @@ def write_combined_taxonomy(path: Path, records: Iterable[RefTaxonomy], force: b
     return count
 
 
-def build_one_minibwa_index(
+def build_one_minimap2_index(
     fasta: Path,
     force: bool,
-    minibwa_path: str,
+    minimap2_path: str,
     index_threads: int,
     logger: logging.Logger,
 ) -> list[Path]:
     if not fasta.exists() or fasta.stat().st_size == 0:
-        logger.warning("Skipping minibwa index for empty FASTA: %s", fasta)
+        logger.warning("Skipping minimap2 index for empty FASTA: %s", fasta)
         return []
 
-    indexes = [Path(f"{fasta}.l2b"), Path(f"{fasta}.mbw")]
+    indexes = [Path(f"{fasta}.mmi")]
     for index in indexes:
         ensure_can_write(index, force)
-    cmd = [minibwa_path, "index", "-t", str(index_threads), str(fasta)]
-    logger.info("Building minibwa index prefix: %s", fasta)
+    temporary = indexes[0].with_suffix(".mmi.tmp")
+    cmd = [minimap2_path, "-x", "sr", "-I", str(sum(len(seq) for _, seq in read_fasta(fasta)) + 1),
+           "-t", str(index_threads), "-d", str(temporary), str(fasta)]
+    logger.info("Building minimap2 index prefix: %s", fasta)
     logger.debug("CMD: %s", " ".join(map(str, cmd)))
-    subprocess.run(cmd, check=True)
+    try:
+        subprocess.run(cmd, check=True)
+        if not temporary.is_file() or temporary.stat().st_size == 0:
+            raise RuntimeError(f"minimap2 produced an empty index: {temporary}")
+        temporary.replace(indexes[0])
+    finally:
+        temporary.unlink(missing_ok=True)
     missing = [path for path in indexes if not path.is_file() or path.stat().st_size == 0]
     if missing:
-        die("minibwa did not create expected index component(s): " + ", ".join(map(str, missing)))
+        die("minimap2 did not create expected index component(s): " + ", ".join(map(str, missing)))
     return indexes
 
 
-def build_minibwa_indexes(
+def build_minimap2_indexes(
     fastas: list[Path],
     force: bool,
     index_jobs: int,
     index_threads: int,
-    minibwa_path: str,
+    minimap2_path: str,
     progress,  # noqa: ANN001
     logger: logging.Logger,
 ) -> list[Path]:
     if not fastas:
         return []
 
-    mb = shutil.which(minibwa_path) if os.sep not in minibwa_path else minibwa_path
+    mb = shutil.which(minimap2_path) if os.sep not in minimap2_path else minimap2_path
     if mb is None:
-        die("minibwa not found in PATH. Install it or rerun with --skip-index.")
+        die("minimap2 not found in PATH. Install it or rerun with --skip-index.")
 
-    task_id = progress.add_task("minibwa indexing", total=len(fastas))
+    task_id = progress.add_task("minimap2 indexing", total=len(fastas))
     built: list[Path] = []
     workers = max(1, min(index_jobs, len(fastas)))
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
         future_to_fasta = {
-            executor.submit(build_one_minibwa_index, fasta, force, str(mb), index_threads, logger): fasta
+            executor.submit(build_one_minimap2_index, fasta, force, str(mb), index_threads, logger): fasta
             for fasta in fastas
         }
         for future in as_completed(future_to_fasta):
@@ -1106,9 +1355,25 @@ def build_parser() -> argparse.ArgumentParser:
         description="Generate short-id FASTA and taxonomy TSV files for metamarker profiling workflows.",
         formatter_class=RichHelpFormatter,
     )
+    parser.add_argument("--help_input", action="version", version=(
+        "Inputs: plain/gzip FASTA; choose SILVA or GTDB R232 SSU, optionally UNITE ITS. "
+        "GTDB filenames must contain r232 and headers must contain seven d__/p__/c__/o__/f__/g__/s__ ranks. "
+        "Sequences use IUPAC DNA/RNA symbols; U becomes T. Empty/invalid sequences fail. "
+        "Duplicate IDs are renamed; exact full-length reverse-complement duplicates are collapsed with shared-prefix taxonomy. "
+        "No coordinates are changed or interpreted. Raw downloads are never modified."))
+    parser.add_argument("--help_default", action="version", version=(
+        "Defaults: archaea 16S >=900 bp; bacteria 16S >=1200 bp (inclusive); no extra 18S/ITS length cutoff. "
+        "NR100 uses equal-length exact sequences, both strands, literal ambiguity symbols, separately per source/marker. "
+        "Taxonomy conflicts/missing ranks stop the shared prefix; lower ranks become Unclassified. "
+        "Preparation: 1 process, batches of 5000. Indexing: 2 jobs, 1 thread/job; choose --index-jobs 1 for limited RAM. "
+        "QC uses temporary SQLite storage in OUTDIR. Existing outputs require --force; partial builds must be restarted. "
+        "All length/NR100 audit tables are generated before sr minimap2 indexes."))
     input_group = parser.add_argument_group("Input databases")
-    input_group.add_argument("--silva", type=Path, help="SILVA FASTA or FASTA.GZ file.")
+    input_group.add_argument("--silva", type=Path, help="SILVA FASTA or FASTA.GZ file; alternative to --gtdb-ssu.")
     input_group.add_argument("--unite", type=Path, help="UNITE FASTA or FASTA.GZ file.")
+
+    input_group.add_argument("--gtdb-ssu", type=Path, action="append", default=[],
+        help="Official GTDB R232 SSU FASTA(.gz); repeat for bacterial/archaeal files. Header taxonomy required; alternative to --silva.")
 
     output_group = parser.add_argument_group("Output files")
     output_group.add_argument(
@@ -1135,6 +1400,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     taxonomy_group = parser.add_argument_group("Taxonomy parsing and filtering")
+    taxonomy_group.add_argument("--min-length-archaea", type=positive_int, default=900,
+        help="Minimum normalized archaeal 16S reference length in bp (inclusive). Default: 900.")
+    taxonomy_group.add_argument("--min-length-bacteria", type=positive_int, default=1200,
+        help="Minimum normalized bacterial 16S reference length in bp (inclusive). Default: 1200.")
     taxonomy_group.add_argument(
         "--unite-default-domain",
         default="Fungi",
@@ -1167,12 +1436,12 @@ def build_parser() -> argparse.ArgumentParser:
     index_group.add_argument(
         "--skip-index",
         action="store_true",
-        help="Do not build minibwa .l2b/.mbw indexes.",
+        help="Do not build minimap2 .mmi indexes.",
     )
     index_group.add_argument(
-        "--minibwa",
-        default="minibwa",
-        help="minibwa executable name or path.",
+        "--minimap2",
+        default="minimap2",
+        help="minimap2 executable name or path.",
     )
     index_group.add_argument(
         "--index-jobs",
@@ -1184,7 +1453,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--index-threads",
         type=positive_int,
         default=1,
-        help="minibwa threads per index-building job. Default: 1.",
+        help="minimap2 threads per index-building job. Default: 1.",
     )
 
     performance_group = parser.add_argument_group("Performance")
@@ -1192,14 +1461,14 @@ def build_parser() -> argparse.ArgumentParser:
         "-t",
         "--threads",
         type=positive_int,
-        default=max(1, min(4, os.cpu_count() or 1)),
-        help="Worker threads for FASTA record preparation.",
+        default=1,
+        help="Preparation processes (legacy option name). Default: 1; benchmark before increasing.",
     )
     performance_group.add_argument(
         "--batch-size",
         type=positive_int,
         default=5000,
-        help="Number of FASTA records submitted to worker threads per batch.",
+        help="Maximum FASTA records per preparation batch. Default: 5000.",
     )
     performance_group.add_argument(
         "--count-records",
@@ -1255,13 +1524,23 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def validate_args(args: argparse.Namespace) -> None:
-    if not args.silva and not args.unite:
-        die("At least one of --silva or --unite is required.")
+    # A bundle has exactly one SSU classification system. UNITE may accompany
+    # either source, but SILVA and GTDB must be built in separate directories.
+    if args.silva and args.gtdb_ssu:
+        die("--silva and --gtdb-ssu are alternative SSU sources. "
+            "Build them separately in different --outdir directories.")
+    if not args.silva and not args.unite and not args.gtdb_ssu:
+        die("At least one of --silva, --unite, or --gtdb-ssu is required.")
 
-    for input_path in (args.silva, args.unite):
+    for input_path in (args.silva, args.unite, *args.gtdb_ssu):
         if input_path and not input_path.is_file():
             die(f"Input FASTA not found: {input_path}")
 
+    for path in args.gtdb_ssu:
+        if "r232" not in path.name.lower():
+            die("GTDB SSU input filename must identify r232; verify release against official checksums.")
+    if len(set(p.resolve() for p in args.gtdb_ssu)) != len(args.gtdb_ssu):
+        die("Duplicate --gtdb-ssu input paths are not allowed.")
     if not (0 < args.display_width_ratio <= 1):
         die("--display-width-ratio must be > 0 and <= 1.")
 
@@ -1272,14 +1551,17 @@ def validate_args(args: argparse.Namespace) -> None:
 def print_run_plan(args: argparse.Namespace, console, logger: logging.Logger) -> None:  # noqa: ANN001
     plan = {
         "SILVA": str(args.silva) if args.silva else "not provided",
+        "GTDB R232": ", ".join(map(str, args.gtdb_ssu)) or "not provided",
         "UNITE": str(args.unite) if args.unite else "not provided",
         "Output directory": str(args.outdir),
         "Combined taxonomy": str(args.combined_taxonomy or (args.outdir / "ref_taxonomy.tsv")),
-        "Threads": str(args.threads),
+        "Preparation processes": str(args.threads),
         "Batch size": str(args.batch_size),
         "Build indexes": "no" if args.skip_index else "yes",
         "Index jobs": str(args.index_jobs),
         "Index threads/job": str(args.index_threads),
+        "16S minimum bp (arc/bac)": f"{args.min_length_archaea}/{args.min_length_bacteria}",
+        "NR100": "exact full-length, both strands, shared-prefix taxonomy",
         "Keep organelles": "yes" if args.keep_organelles else "no",
         "Organelle keywords": ", ".join(args.organelle_keywords),
         "UNITE SH suffix": "no" if args.no_unite_sh_suffix else "yes",
@@ -1326,7 +1608,7 @@ def print_summary(stats_list: list[ProcessStats], index_paths: list[Path], conso
             )
         console.print(table)
         if index_paths:
-            index_table = Table(title="minibwa index components")
+            index_table = Table(title="minimap2 index components")
             index_table.add_column("Index path", style="green")
             for path in index_paths:
                 index_table.add_row(str(path))
@@ -1384,6 +1666,7 @@ def main(argv: list[str] | None = None) -> int:
                 count_records=args.count_records,
                 logger=logger,
             )
+            records = qc_source(records, fastas, stats, args, logger)
             all_records.extend(records)
             index_fastas.extend(fastas)
             stats_list.append(stats)
@@ -1403,21 +1686,30 @@ def main(argv: list[str] | None = None) -> int:
                 count_records=args.count_records,
                 logger=logger,
             )
+            records = qc_source(records, fastas, stats, args, logger)
             all_records.extend(records)
             index_fastas.extend(fastas)
             stats_list.append(stats)
 
+        if args.gtdb_ssu:
+            records, fastas, stats = process_gtdb(args.gtdb_ssu, args.outdir,
+                                                 id_registry, args.force, logger)
+            records = qc_source(records, fastas, stats, args, logger)
+            all_records.extend(records)
+            stats_list.append(stats)
+            index_fastas.extend(fastas)
+        write_source_manifest(args)
         if not args.skip_combined:
             write_combined_taxonomy(combined_taxonomy, all_records, args.force, logger)
 
         built_indexes: list[Path] = []
         if not args.skip_index:
-            built_indexes = build_minibwa_indexes(
+            built_indexes = build_minimap2_indexes(
                 index_fastas,
                 args.force,
                 args.index_jobs,
                 args.index_threads,
-                args.minibwa,
+                args.minimap2,
                 progress,
                 logger,
             )
