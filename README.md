@@ -1519,7 +1519,7 @@ With this example, seqkit uses up to 4 threads, while BBDuk/minimap2 use up to 1
 
 ## Output layout
 
-The current output layout keeps important result files directly under `OUTDIR` and stores large intermediate files in numbered directories.
+The current output layout keeps important result files directly under `OUTDIR` and stores large intermediate files in numbered directories. Since v0.2.1, workflow directories follow `--markers` and `--steps`. The example below is a full `--markers 16S --rank genus` run:
 
 ```text
 metamarker_profile_out/
@@ -1529,26 +1529,27 @@ metamarker_profile_out/
 ├── commands/
 │   ├── reads_count/
 │   ├── extract/
-│   ├── align/
-│   └── abundance/
+│   └── align/
 ├── reads_stat.tsv
 ├── all.marker_rpm.genus.long.tsv
 ├── all.marker_rpm.genus.assignment_stats.tsv
 ├── all.marker_rpm.assignment_qc.tsv
 ├── 02_marker_reads/
 │   ├── 16S/
-│   ├── 18S/
-│   ├── ITS/
 │   ├── stats/
 │   └── tmp/
 ├── 03_align/
 │   ├── 16S/<sample>.16S.bam
-│   ├── 18S/<sample>.18S.bam
-│   ├── ITS/<sample>.ITS.bam
 │   └── tmp/
 ├── .checkpoints/
 └── .tmp/
 ```
+
+- Only selected markers get subdirectories: `--markers 16S` does not create `18S/` or `ITS/`. Adding a marker later creates its directories while preserving existing results.
+- Only selected stages get workflow/checkpoint directories. For example, a fresh `--steps reads_count` run does not create `02_marker_reads/` or `03_align/`; abundance-only runs consume existing BAMs without creating extraction directories.
+- `commands/<stage>/` is created when an external command is recorded. Native Python read counting and abundance calculation do not create empty command directories.
+- `--dry-run` and `--check-deps` create only the output root and inspection files (log, `run_config.tsv`, and `sample_manifest.tsv` when samples are supplied). They do not create workflow, command, checkpoint, or temporary directories.
+- Existing directories are never removed by this initialization change. Upgrading retains old empty marker directories as well as real results; output filenames and checkpoint locations stay compatible with earlier runs. References do not need rebuilding for this update.
 
 ### Important output tables
 

@@ -500,7 +500,14 @@ def require_minimap2_index(label: str, prefix: str, opt: str) -> None:
     require_file(label + " minimap2 index", prefix, opt)
 
 
-def init_paths(outdir: str) -> Paths:
+def init_paths(
+    outdir: str,
+    markers: Optional[Sequence[str]] = None,
+    steps: Optional[Sequence[str]] = None,
+) -> Paths:
+    """Prepare only selected workflow directories; an empty steps list is preflight."""
+    markers = normalize_markers(DEFAULT_MARKERS) if markers is None else markers
+    steps = normalize_steps(DEFAULT_STEPS) if steps is None else steps
     out = Path(outdir)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     paths = Paths(
@@ -519,32 +526,24 @@ def init_paths(outdir: str) -> Paths:
         main_log=str(out / f"metamarker_profile.{timestamp}.log"),
     )
 
-    for d in [
-        paths.outdir,
-        paths.marker_dir,
-        paths.align_dir,
-        paths.tmp_dir,
-        paths.clean_tmp_dir,
-        paths.abundance_tmp_dir,
-        paths.task_log_dir,
-        paths.command_dir,
-        Path(paths.command_dir) / "reads_count",
-        Path(paths.command_dir) / "extract",
-        Path(paths.command_dir) / "align",
-        Path(paths.command_dir) / "abundance",
-        Path(paths.status_dir) / "reads_count",
-        Path(paths.status_dir) / "extract",
-        Path(paths.status_dir) / "align",
-        Path(paths.status_dir) / "abundance",
-    ]:
-        ensure_dir(d)
-
-    for marker in MARKER_ORDER:
-        ensure_dir(Path(paths.marker_dir) / marker)
-        ensure_dir(Path(paths.align_dir) / marker)
-    ensure_dir(Path(paths.marker_dir) / "stats")
-    ensure_dir(Path(paths.marker_dir) / "tmp")
-    ensure_dir(Path(paths.align_dir) / "tmp")
+    ensure_dir(out)
+    for step in steps:
+        ensure_dir(Path(paths.status_dir) / step)
+    if "reads_count" in steps:
+        ensure_dir(paths.clean_tmp_dir)
+    if "extract" in steps:
+        for marker in markers:
+            ensure_dir(Path(paths.marker_dir) / marker)
+        ensure_dir(Path(paths.marker_dir) / "stats")
+        ensure_dir(Path(paths.marker_dir) / "tmp")
+    if "align" in steps:
+        for marker in markers:
+            ensure_dir(Path(paths.align_dir) / marker)
+        ensure_dir(Path(paths.align_dir) / "tmp")
+    if "abundance" in steps:
+        ensure_dir(paths.abundance_tmp_dir)
+    # Command writers create their stage directories only when a command runs.
+    # Python-only abundance has no external command directory.
     Path(paths.main_log).touch()
     return paths
 
@@ -807,6 +806,7 @@ def count_reads_with_seqkit(sample: Sample, cfg: Config, paths: Paths, tmp: Path
 
 
 def count_reads_with_python(sample: Sample, log_file: Path, reason: str = "") -> Tuple[int, int]:
+    ensure_dir(log_file.parent)
     with open(log_file, "a", encoding="utf-8") as log:
         if reason:
             log.write(f"[{now()}] [WARN] Falling back to native Python FASTQ count: {reason}\n")
@@ -1890,7 +1890,9 @@ def main() -> None:
     args = parser.parse_args()
     validate_cli(args)
 
-    paths = init_paths(args.outdir)
+    markers = normalize_markers(args.markers)
+    steps = normalize_steps(args.steps)
+    paths = init_paths(args.outdir, markers, [] if args.dry_run or args.check_deps else steps)
     console = make_console()
     logger = setup_logger(console, paths.main_log, args.verbose)
 

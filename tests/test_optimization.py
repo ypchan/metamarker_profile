@@ -23,6 +23,61 @@ spec.loader.exec_module(builder)
 
 
 class RegressionTests(unittest.TestCase):
+    def test_selected_layout_preserves_existing_results(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'profile'
+            paths = cli.init_paths(str(root), ['16S'], cli.normalize_steps('all'))
+            for directory in ('02_marker_reads', '03_align'):
+                self.assertTrue((root / directory / '16S').is_dir())
+                for marker in ('18S', 'ITS'):
+                    self.assertFalse((root / directory / marker).exists())
+            self.assertFalse(Path(paths.command_dir).exists())
+            cli.write_command(paths, 'align', 's', ['minimap2', '--version'])
+            self.assertEqual({p.name for p in Path(paths.command_dir).iterdir()}, {'align'})
+            saved = root / '03_align/16S/s.16S.bam'
+            saved.write_bytes(b'existing result')
+            cli.init_paths(str(root), ['ITS'], ['extract', 'align'])
+            self.assertEqual(saved.read_bytes(), b'existing result')
+            self.assertTrue((root / '03_align/ITS').is_dir())
+            self.assertFalse((root / '03_align/18S').exists())
+
+    def test_abundance_only_layout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'profile'
+            paths = cli.init_paths(str(root), ['16S'], ['abundance'])
+            self.assertTrue(Path(paths.abundance_tmp_dir).is_dir())
+            self.assertTrue((Path(paths.status_dir) / 'abundance').is_dir())
+            for name in ('02_marker_reads', '03_align', 'commands', '.tmp/01_reads_count'):
+                self.assertFalse((root / name).exists())
+
+    def test_cli_preflight_and_native_count_layout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fastq = root / 'reads.fq'
+            fastq.write_text('@read1\nACGT\n+\nIIII\n')
+            base = [sys.executable, '-m', 'metamarker_profile.cli', '--markers', '16S',
+                    '--steps', 'reads_count', '--read-count-method', 'python', '--quiet']
+            sample = ['--sample-id', 's', '--r1', str(fastq), '--r2', str(fastq)]
+            for flag in ('--dry-run', '--check-deps'):
+                out = root / flag.lstrip('-')
+                command = base + ['--outdir', str(out), flag]
+                if flag == '--dry-run':
+                    command += sample
+                subprocess.run(command, check=True, capture_output=True)
+                self.assertFalse(any(p.is_dir() for p in out.iterdir()))
+                self.assertTrue((out / 'run_config.tsv').is_file())
+            out = root / 'counts'
+            command = base + sample + ['--outdir', str(out)]
+            subprocess.run(command, check=True, capture_output=True)
+            counts = (out / 'reads_stat.tsv').read_bytes()
+            with (out / 'reads_stat.tsv').open() as handle:
+                self.assertEqual(next(csv.DictReader(handle, delimiter='\t'))['clean_reads_total'], '2')
+            subprocess.run(command, check=True, capture_output=True)
+            self.assertEqual((out / 'reads_stat.tsv').read_bytes(), counts)
+            self.assertTrue((out / '.checkpoints/reads_count/s.done').is_file())
+            for name in ('02_marker_reads', '03_align', 'commands', '.tmp/abundance'):
+                self.assertFalse((out / name).exists())
+
     def test_ids_and_cigar(self):
         registry = builder.IdRegistry()
         names = [registry.unique(x) for x in ['a', 'a', 'a_2', 'a', 'a_2']]

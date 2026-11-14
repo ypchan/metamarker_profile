@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "metamarker-profile"
-version = "0.2.0"
+version = "0.2.1"
 description = "Marker-read profiling workflow for paired-end metagenomic clean reads."
 readme = "README.md"
 requires-python = ">=3.10"
